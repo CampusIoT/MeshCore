@@ -272,7 +272,9 @@ public:
   bool switchTxSF(uint8_t sf) {
     if (sf == 0 || sf == spreadingFactor) return false;
     standby();                        // change SF from standby, not continuous RX (avoids CMD_PERR)
-    _saved_sf = spreadingFactor;
+    // Only capture the floor on the FIRST switch. A second switch while still switched (send
+    // failure that skipped onSendFinished, or two queued packets at different SFs.
+    if (!_sf_switched) _saved_sf = spreadingFactor;
     if (setSpreadingFactor(sf) == RADIOLIB_ERR_NONE) { _sf_switched = true; return true; }
     return false;                     // SF unchanged on failure; nothing to restore
   }

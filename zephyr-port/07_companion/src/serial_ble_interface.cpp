@@ -192,15 +192,25 @@ bool SerialBLEInterface::isWriteBusy() const { return _send_len >= (QSZ * 2 / 3)
 
 void SerialBLEInterface::_onConnect(void *conn)
 {
-	_conn = bt_conn_ref((struct bt_conn *)conn);
+	struct bt_conn *c = bt_conn_ref((struct bt_conn *)conn);
+	k_mutex_lock(&_lock, K_FOREVER);
+	_conn = c;
+	_recv_len = 0;
+	k_mutex_unlock(&_lock);
 	_secured = false;
 	_advertising = false;   /* Zephyr stops connectable adv once a connection forms */
-	_send_len = 0;
-	k_mutex_lock(&_lock, K_FOREVER); _recv_len = 0; k_mutex_unlock(&_lock);
+	/* Do NOT write _send_len from BT context. shiftSend() does check-then-decrement, Hand the main thread a flag and let it clear its own queue. */
+	_send_flush = true;
 }
 void SerialBLEInterface::_onDisconnect(void *conn)
 {
-	if (_conn) { bt_conn_unref((struct bt_conn *)_conn); _conn = nullptr; }
+	k_mutex_lock(&_lock, K_FOREVER);
+	struct bt_conn *c = (struct bt_conn *)_conn;
+	_conn = nullptr;
+	k_mutex_unlock(&_lock);
+	/* unref outside the lock: _onRx() also takes _lock from BT context, so holding it
+	 * across a BT API call risks deadlocking against the main thread's drain. */
+	if (c) bt_conn_unref(c);
 	_secured = false;
 	/* re-advertise is handled in checkRecvFrame() (main thread) avoid BT calls here */
 }
@@ -252,16 +262,26 @@ size_t SerialBLEInterface::checkRecvFrame(uint8_t dest[])
 	 * call (multiple notifications per connection event) instead of one per loop tick;
 	 * stop on -ENOMEM (buffers full, retry next call). Speeds up multi-frame answers
 	 * (settings/contacts) without touching connection parameters. */
+	if (_send_flush) { _send_flush = false; _send_len = 0; }   /* stale frames from a past link */
+
 	if (_send_len > 0) {
-		if (!isConnected()) {
+		/* Hold our own reference for the whole drain. The BT thread can run _onDisconnect()
+		 * at any point inside the loop below*/
+		k_mutex_lock(&_lock, K_FOREVER);
+		struct bt_conn *c = _conn ? bt_conn_ref((struct bt_conn *)_conn) : NULL;
+		k_mutex_unlock(&_lock);
+
+		if (c == NULL || !_secured) {
 			_send_len = 0;
+			if (c) bt_conn_unref(c);
 		} else {
 			while (_send_len > 0) {
-				int rc = bt_gatt_notify((struct bt_conn *)_conn, &nus_svc.attrs[1], _send[0].buf, _send[0].len);
+				int rc = bt_gatt_notify(c, &nus_svc.attrs[1], _send[0].buf, _send[0].len);
 				if (rc == 0) { mc_dump("NODE->APP", _send[0].buf, _send[0].len); shiftSend(); }
 				else if (rc == -ENOTCONN) { shiftSend(); break; }   /* gone */
 				else { printk("BLE: bt_nus_send rc=%d (retry)\n", rc); break; }  /* -ENOMEM: buffers full */
 			}
+			bt_conn_unref(c);
 		}
 	}
 	/* return one received frame */

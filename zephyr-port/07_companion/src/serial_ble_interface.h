@@ -41,12 +41,16 @@ class SerialBLEInterface : public BaseSerialInterface {
 	static const uint8_t QSZ = 12;
 
 	Frame _send[QSZ];
-	uint8_t _send_len = 0;          /* main-thread only */
+	uint8_t _send_len = 0;          /* main-thread only, see _send_flush */
 	Frame _recv[QSZ];
 	uint8_t _recv_len = 0;          /* filled in BT ctx, read in main -> guarded by _lock */
-	struct k_mutex _lock;
+	struct k_mutex _lock;           /* guards _recv/_recv_len and _conn */
 
-	void *_conn = nullptr;          /* struct bt_conn* */
+	/* Set from BT ctx on connect so the main thread drops stale queued frames. Writing
+	 * _send_len directly from BT ctx raced shiftSend()'s check-then-decrement. */
+	volatile bool _send_flush = false;
+
+	void *_conn = nullptr;          /* struct bt_conn*, guarded by _lock */
 	bool _enabled = false;
 	bool _secured = false;
 	bool _advertising = false;

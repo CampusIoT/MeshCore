@@ -108,7 +108,11 @@ protected:
 #ifdef MESH_MULTISF
   int8_t getSelfAdvertTxPower() const override { return _prefs.tx_power_dbm; }   // ADR: advertise our TX power
   void sendPolyglotAdvertCopies();   // zero-hop self-advert repeats, one per SF in the contact index
+  unsigned long _next_coldstart_advert;   // earliest millis for the next empty-index SF sweep (0 = never run)
 #endif
+  // Self-advert scheduling. Without this the companion NEVER announces itself
+  bool          _advert_scheduled;   // boot advert has been placed on the timer
+  unsigned long next_self_advert;    // millis of the next self-advert (0 = none pending)
   float getAirtimeBudgetFactor() const override;
   int getInterferenceThreshold() const override;
   int calcRxDelay(float score, uint32_t air_time) const override;

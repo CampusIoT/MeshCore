@@ -53,19 +53,10 @@ struct ConnectionInfo {
 
 #include "ChannelDetails.h"
 
-/**
- *  \brief  abstract Mesh class for common 'chat' client
- */
-#ifdef MESH_MULTISF
-// Per-link ADR (multi-SF). Our TX power rides in the advert's officially-"FUTURE" feat1 field,
-// tagged with a 0xAD marker byte so unrelated feat1 uses are ignored by our decoder.
-#define ADR_TX_POWER_UNKNOWN  ((int8_t)-128)
-static inline uint16_t adrEncodeTxPower(int8_t dbm) { return (uint16_t)0xAD00 | (uint8_t)dbm; }
-static inline int8_t   adrDecodeTxPower(uint16_t feat1) {
-  return ((feat1 >> 8) == 0xAD) ? (int8_t)(feat1 & 0xFF) : ADR_TX_POWER_UNKNOWN;
-}
-// Polyglot: our RX window (floor..top SF) rides in feat2, 0x5F marker byte + two SF nibbles.
-
+// RX-window advert field (feat2): 0x5F marker byte + two SF nibbles. Deliberately OUTSIDE the
+// MESH_MULTISF guard. It is the single-SF nodes whose window most needs announcing, since they are the
+// ones a multi-SF peer cannot reach off-floor. Wire-compatible: the ADV_FEAT2_MASK bit is upstream
+// MeshCore, so nodes that do not understand the payload still skip the 2 bytes and parse the name.
 static inline uint16_t adrEncodeSFWindow(uint8_t floor_sf, uint8_t top_sf) {
   if (top_sf < floor_sf) top_sf = floor_sf;   // single-SF radio: window degenerates to the floor
   return (uint16_t)0x5F00 | (uint16_t)((floor_sf & 0x0F) << 4) | (uint16_t)(top_sf & 0x0F);
@@ -77,6 +68,18 @@ static inline bool adrDecodeSFWindow(uint16_t feat2, uint8_t* floor_sf, uint8_t*
   if (f < 5 || f > 12 || t < f || t > 12) return false;
   *floor_sf = f; *top_sf = t;
   return true;
+}
+
+/**
+ *  \brief  abstract Mesh class for common 'chat' client
+ */
+#ifdef MESH_MULTISF
+// Per-link ADR (multi-SF). Our TX power rides in the advert's officially-"FUTURE" feat1 field,
+// tagged with a 0xAD marker byte so unrelated feat1 uses are ignored by our decoder.
+#define ADR_TX_POWER_UNKNOWN  ((int8_t)-128)
+static inline uint16_t adrEncodeTxPower(int8_t dbm) { return (uint16_t)0xAD00 | (uint8_t)dbm; }
+static inline int8_t   adrDecodeTxPower(uint16_t feat1) {
+  return ((feat1 >> 8) == 0xAD) ? (int8_t)(feat1 & 0xFF) : ADR_TX_POWER_UNKNOWN;
 }
 #endif
 
@@ -146,6 +149,9 @@ protected:
   int getContactAdvertSFs(uint8_t dest[], int max) const;
   // Cross-floor flood rescue: clone 'src' and send it zero-hop direct at the contact's SF.
   void sendCrossSFZeroHopCopy(const ContactInfo& c, const mesh::Packet* src, uint32_t delay_millis);
+  // Airtime an ACK round-trip to `c` must actually cover. _radio->getEstAirtimeFor() reports the
+  // FLOOR-SF figure. Over-estimating here is harmless (we just wait longer before declaring failure); under-estimating is what caused the retry storm.
+  uint32_t estAirtimeForContact(uint32_t t_floor, const ContactInfo& c) const;
 #endif
 
   // 'UI' concepts, for sub-classes to implement

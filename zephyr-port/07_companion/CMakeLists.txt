@@ -14,6 +14,16 @@ endif()
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(mc_zephyr_companion)
 
+# BLE controller done-event pool. Default is EVENT_DONE_MAX = 4 + EVENT_DEFER_MAX (4-5 nodes).
+# ull_event_done() returns NULL when that pool is empty, a condition upstream ull.c itself
+# comments as "Not fatal ... we will loose the packets in software stack". But its caller
+# lll_done() (lll.c:603) escalates it to LL_ASSERT_ERR, which halts the device with an undefined
+# instruction. Observed on this board: a USAGE FAULT at lll_done during LoRa RX bursts, when the
+# main thread's SPI + per-packet logging keeps ULL from draining the queue in time. Widening the
+# pool absorbs that transient instead of muting the assert. 30-40 bytes per node.
+# (Same family as the CONFIG_BT_CTLR_ASSERT_OVERHEAD_START workaround in prj.conf.)
+zephyr_compile_definitions(VENDOR_EVENT_DONE_MAX=12)
+
 get_filename_component(MC_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set(CR       "${MC_ROOT}/examples/companion_radio")
 set(ALFS     "${MC_ROOT}/arch/stm32/Adafruit_LittleFS_stm32/src")
@@ -103,6 +113,10 @@ if(LR2021_MULTISF)
   # per-packet rx-pkt logging (heavy: printk per RX) -> off by default
   if(LR2021_MULTISF_DEBUG)
     target_compile_definitions(app PRIVATE LR2021_MULTISF_DEBUG=1)
+    # MESH_MULTISF_DEBUG: the radio-agnostic half, traces the per-contact SF/ADR decisions in
+    # BaseChatMesh (advertised RX window, cross-SF clone emitted vs skipped and why). Separate
+    # from MESH_DEBUG, which is too verbose to leave on while measuring radio timing.
+    target_compile_definitions(app PRIVATE MESH_MULTISF_DEBUG=1)
   endif()
   message(STATUS "MeshCore: LR2021 multi-SF receive enabled")
 endif()

@@ -9,16 +9,56 @@
   #define TXT_ACK_DELAY     200
 #endif
 
+// Multi-SF / ADR decision tracing. Deliberately separate from MESH_DEBUG, which is far too
+// verbose to leave enabled during a radio-timing test. Zephyr routes it to printk (RTT).
+#if defined(MESH_MULTISF) && defined(MESH_MULTISF_DEBUG)
+  #if defined(__ZEPHYR__)
+    #include <zephyr/sys/printk.h>
+    #define MSF_TRACE(...) printk(__VA_ARGS__)
+  #else
+    #define MSF_TRACE(...) MESH_DEBUG_PRINTLN(__VA_ARGS__)
+  #endif
+#else
+  #define MSF_TRACE(...)
+#endif
+
 #ifdef MESH_MULTISF
 // True when this received packet's RF transmitter was (almost certainly) the contact itself,
 static inline bool isZeroHopRecv(const mesh::Packet* pkt, const ContactInfo& c) {
   return pkt->isRouteFlood() ? (pkt->path_len == 0) : (c.out_path_len == 0);
 }
 
+uint32_t BaseChatMesh::estAirtimeForContact(uint32_t t_floor, const ContactInfo& c) const {
+  uint8_t sf = linkTxSF(c);
+  uint8_t floor_sf = _radio->getFloorRxSF();
+  if (sf == 0 || floor_sf == 0 || sf <= floor_sf) return t_floor;   // single-SF radio, or at/below floor
+  uint8_t shift = sf - floor_sf;
+  if (shift > 4) shift = 4;   // detectors only span floor..floor+4; clamp so a  fake SF can't overflow
+  return t_floor << shift;    // mirrors CustomLR2021Wrapper::getEstAirtimeFor()'s per-SF scaling
+}
+
 void BaseChatMesh::sendCrossSFZeroHopCopy(const ContactInfo& c, const mesh::Packet* src, uint32_t delay_millis) {
   uint8_t sf = linkTxSF(c);
-  if (sf == 0 || sf == _radio->getFloorRxSF()) return;   // the floor flood is already audible to them
-  if (c.last_rx_sf == 0) return;   // never heard them zero-hop -> not a neighbor, copy is wasted air
+  uint8_t floor_sf = _radio->getFloorRxSF();
+  MSF_TRACE("xsf: %s pref=%u top=%u lastrx=%u ourfloor=%u -> sf=%u\n", c.name,
+            (unsigned)c.pref_sf, (unsigned)c.rx_top_sf, (unsigned)c.last_rx_sf,
+            (unsigned)floor_sf, (unsigned)sf);
+  if (sf == 0 || sf == floor_sf) {
+    MSF_TRACE("xsf: SKIP (sf==0 or == our floor)\n");
+    return;   // the floor flood is already audible to them
+  }
+  if (c.last_rx_sf == 0) {
+    MSF_TRACE("xsf: SKIP (never heard zero-hop)\n");
+    return;   // not a neighbor, copy is wasted air
+  }
+  // They ADVERTISED an RX window covering our floor, so the flood we are about to send already reaches them
+  if (c.pref_sf && c.rx_top_sf && floor_sf >= c.pref_sf && floor_sf <= c.rx_top_sf) {
+    MSF_TRACE("xsf: SKIP (their window %u..%u covers our floor %u)\n",
+              (unsigned)c.pref_sf, (unsigned)c.rx_top_sf, (unsigned)floor_sf);
+    return;
+  }
+  MSF_TRACE("xsf: CLONE at sf=%u (their window %u..%u does NOT cover floor %u)\n",
+            (unsigned)sf, (unsigned)c.pref_sf, (unsigned)c.rx_top_sf, (unsigned)floor_sf);
 
   auto copy = obtainNewPacket();
   if (copy == NULL) return;        // pool exhausted: the flood still goes out, just not cross-SF
@@ -49,10 +89,9 @@ mesh::Packet* BaseChatMesh::createSelfAdvert(const char* name) {
     AdvertDataBuilder builder(ADV_TYPE_CHAT, name);
 #ifdef MESH_MULTISF
     { int8_t p = getSelfAdvertTxPower(); if (p != ADR_TX_POWER_UNKNOWN) builder.setFeat1(adrEncodeTxPower(p)); }
-    // polyglot: announce the RX window (floor = our preferred SF, top = highest side detector)
-    // so peers auto-select a TX SF we can hear instead of the user retuning per conversation
-    { uint8_t f = _radio->getFloorRxSF(); if (f) builder.setFeat2(adrEncodeSFWindow(f, _radio->getTopRxSF())); }
 #endif
+    // Announce our RX window on EVERY build, multi-SF or not. 
+    { uint8_t f = _radio->getFloorRxSF(); if (f) builder.setFeat2(adrEncodeSFWindow(f, _radio->getTopRxSF())); }
     app_data_len = builder.encodeTo(app_data);
   }
 
@@ -66,8 +105,9 @@ mesh::Packet* BaseChatMesh::createSelfAdvert(const char* name, double lat, doubl
     AdvertDataBuilder builder(ADV_TYPE_CHAT, name, lat, lon);
 #ifdef MESH_MULTISF
     { int8_t p = getSelfAdvertTxPower(); if (p != ADR_TX_POWER_UNKNOWN) builder.setFeat1(adrEncodeTxPower(p)); }
-    { uint8_t f = _radio->getFloorRxSF(); if (f) builder.setFeat2(adrEncodeSFWindow(f, _radio->getTopRxSF())); }
 #endif
+    // Announce our RX window on EVERY build, multi-SF or not.
+    { uint8_t f = _radio->getFloorRxSF(); if (f) builder.setFeat2(adrEncodeSFWindow(f, _radio->getTopRxSF())); }
     app_data_len = builder.encodeTo(app_data);
   }
 
@@ -239,8 +279,13 @@ void BaseChatMesh::onAdvertRecv(mesh::Packet* packet, const mesh::Identity& id, 
   // from a 0-hop (direct) advert, where the metrics reflect the real us<->them link, not a relay.
   { int8_t tp = adrDecodeTxPower(parser.getFeat1()); if (tp != ADR_TX_POWER_UNKNOWN) from->their_tx_power = tp; }
   { uint8_t f, t;
-    if (adrDecodeSFWindow(parser.getFeat2(), &f, &t)) {
+    if (!adrDecodeSFWindow(parser.getFeat2(), &f, &t)) {
+      // No feat2 marker: we cannot know which SFs they listen on, so linkTxSF() falls back to last_rx_sf
+      MSF_TRACE("adv: %s carries NO SF window (feat2 absent) -> will fall back to last_rx_sf=%u\n",
+                from->name, (unsigned)from->last_rx_sf);
+    } else {
       from->pref_sf = f; from->rx_top_sf = t;
+      MSF_TRACE("adv: %s advertises SF window %u..%u\n", from->name, (unsigned)f, (unsigned)t);
       MESH_DEBUG_PRINTLN("onAdvertRecv: %s advertises SF window %u..%u", from->name, (uint32_t)f, (uint32_t)t);
     }
   }
@@ -528,6 +573,9 @@ int  BaseChatMesh::sendMessage(const ContactInfo& recipient, uint32_t timestamp,
   if (pkt == NULL) return MSG_SEND_FAILED;
 
   uint32_t t = _radio->getEstAirtimeFor(pkt->getRawLength());
+#ifdef MESH_MULTISF
+  t = estAirtimeForContact(t, recipient);   // floor estimate -> this contact's real SF
+#endif
 
   int rc;
   if (recipient.out_path_len == OUT_PATH_UNKNOWN) {
@@ -558,6 +606,9 @@ int  BaseChatMesh::sendCommandData(const ContactInfo& recipient, uint32_t timest
   if (pkt == NULL) return MSG_SEND_FAILED;
 
   uint32_t t = _radio->getEstAirtimeFor(pkt->getRawLength());
+#ifdef MESH_MULTISF
+  t = estAirtimeForContact(t, recipient);   // floor estimate -> this contact's real SF
+#endif
   int rc;
   if (recipient.out_path_len == OUT_PATH_UNKNOWN) {
     sendFloodScoped(recipient, pkt);
@@ -681,6 +732,9 @@ int BaseChatMesh::sendLogin(const ContactInfo& recipient, const char* password, 
   }
   if (pkt) {
     uint32_t t = _radio->getEstAirtimeFor(pkt->getRawLength());
+#ifdef MESH_MULTISF
+    t = estAirtimeForContact(t, recipient);   // floor estimate -> this contact's real SF
+#endif
     if (recipient.out_path_len == OUT_PATH_UNKNOWN) {
       sendFloodScoped(recipient, pkt);
       est_timeout = calcFloodTimeoutMillisFor(t);
@@ -709,6 +763,9 @@ int BaseChatMesh::sendAnonReq(const ContactInfo& recipient, const uint8_t* data,
   }
   if (pkt) {
     uint32_t t = _radio->getEstAirtimeFor(pkt->getRawLength());
+#ifdef MESH_MULTISF
+    t = estAirtimeForContact(t, recipient);   // floor estimate -> this contact's real SF
+#endif
     if (recipient.out_path_len == OUT_PATH_UNKNOWN) {
       sendFloodScoped(recipient, pkt);
       est_timeout = calcFloodTimeoutMillisFor(t);
@@ -739,6 +796,9 @@ int  BaseChatMesh::sendRequest(const ContactInfo& recipient, const uint8_t* req_
   }
   if (pkt) {
     uint32_t t = _radio->getEstAirtimeFor(pkt->getRawLength());
+#ifdef MESH_MULTISF
+    t = estAirtimeForContact(t, recipient);   // floor estimate -> this contact's real SF
+#endif
     if (recipient.out_path_len == OUT_PATH_UNKNOWN) {
       sendFloodScoped(recipient, pkt);
       est_timeout = calcFloodTimeoutMillisFor(t);
@@ -769,6 +829,9 @@ int  BaseChatMesh::sendRequest(const ContactInfo& recipient, uint8_t req_type, u
   }
   if (pkt) {
     uint32_t t = _radio->getEstAirtimeFor(pkt->getRawLength());
+#ifdef MESH_MULTISF
+    t = estAirtimeForContact(t, recipient);   // floor estimate -> this contact's real SF
+#endif
     if (recipient.out_path_len == OUT_PATH_UNKNOWN) {
       sendFloodScoped(recipient, pkt);
       est_timeout = calcFloodTimeoutMillisFor(t);

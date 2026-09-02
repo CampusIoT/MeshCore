@@ -166,11 +166,11 @@ public:
       display.setColor(DisplayDriver::YELLOW);
       display.setTextSize(2);
       sprintf(tmp, "MSG: %d", _task->getMsgCount());
-      // display.setCursor(0, 26);   // two 8px lines below the status bar (was y=10)
+      display.setCursor(0, 26);   // two 8px lines below the status bar (was y=10)
       display.print(tmp);
 
       sprintf(tmp, "BATT: %.2fV", _task->getCachedBattMV() / 1000.0f);
-      // display.setCursor(0, 35);   // keep the original 9px gap under MSG (was y=19)
+      display.setCursor(0, 35);   // keep the original 9px gap under MSG (was y=19)
       display.print(tmp);
 
       #ifdef WIFI_SSID

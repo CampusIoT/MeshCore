@@ -100,6 +100,17 @@
 
 #define MAX_CHANNEL_DATA_LENGTH       (MAX_FRAME_SIZE - 9)
 
+// Boot self-advert: long enough that the radio, filesystem and BLE are all up, plus a per-node
+// jitter derived from our own pubkey so a rack of nodes powered on together does not transmit in
+// the same instant. Deterministic.
+#define SELF_ADVERT_BOOT_DELAY_MILLIS   15000
+#define SELF_ADVERT_JITTER_STEP_MILLIS  60      /* x pub_key[0] (0..255) spread */
+// Periodic re-announce. A compile-time constant on purpose: the companion's NodePrefs is a
+// hand-serialised struct with fixed byte offsets (DataStore::loadPrefsInt), so adding a tunable
+// here would change the on-disk format for an interval nobody has asked to configure yet.
+// Set to 0 to make the boot advert a one-shot.
+#define SELF_ADVERT_PERIOD_MILLIS       (30 * 60 * 1000)
+
 #define SEND_TIMEOUT_BASE_MILLIS        500
 #define FLOOD_SEND_TIMEOUT_FACTOR       16.0f
 #define DIRECT_SEND_PERHOP_FACTOR       6.0f
@@ -862,6 +873,11 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
       _serial(NULL), telemetry(MAX_PACKET_PAYLOAD - 4), _store(&store), _ui(ui) {
   _iter_started = false;
   _cli_rescue = false;
+#ifdef MESH_MULTISF
+  _next_coldstart_advert = 0;
+#endif
+  _advert_scheduled = false;
+  next_self_advert = 0;
   offline_queue_len = 0;
   app_target_ver = 0;
   clearPendingReqs();
@@ -2226,6 +2242,19 @@ void MyMesh::checkSerialInterface() {
 void MyMesh::loop() {
   BaseChatMesh::loop();
 
+  // Boot advert (always, once) then periodic while _prefs.advert_interval is non-zero. 
+  // advert() is the same zero-hop + polyglot send the user button performs.
+  if (!_advert_scheduled) {
+    _advert_scheduled = true;
+    next_self_advert = futureMillis(SELF_ADVERT_BOOT_DELAY_MILLIS
+                       + (uint32_t)self_id.pub_key[0] * SELF_ADVERT_JITTER_STEP_MILLIS);
+  } else if (next_self_advert != 0 && millisHasNowPassed(next_self_advert)) {
+    advert();
+    next_self_advert = (SELF_ADVERT_PERIOD_MILLIS > 0)
+        ? futureMillis(SELF_ADVERT_PERIOD_MILLIS)
+        : 0;   // periodic disabled: the boot advert was a one-shot
+  }
+
   if (_cli_rescue) {
     checkCLIRescueCmd();
   } else {
@@ -2262,11 +2291,34 @@ bool MyMesh::advert() {
 }
 
 #ifdef MESH_MULTISF
+// Minimum spacing between full RX-window sweeps. 9.5s airtime per sweep (SF8+9+10+11 @62.5kHz)
+// -> 5min = 3.2% duty, inside the 869.4-869.65MHz 10% allowance. Do not go below ~2min.
+#define COLDSTART_SWEEP_INTERVAL_MILLIS  (5 * 60 * 1000)
+
 void MyMesh::sendPolyglotAdvertCopies() {
   // Repeat the zero-hop self-advert once per distinct non-floor SF found in the contact index,
   // each copy transmitted AT that SF
   uint8_t sfs[4];
   int n = getContactAdvertSFs(sfs, 4);
+
+  // n == 0 means no peer we know of needs a non-floor SF: the index is empty (fresh node / after a
+  // chip erase) OR every contact already sits on our floor. Either way our advert only goes out at
+  // the floor SF. Sweep the whole RX window instead: exactly the SFs our own side detectors demodulate
+  if (n == 0) {
+    uint8_t floor_sf = _radio->getFloorRxSF();
+    uint8_t top_sf   = _radio->getTopRxSF();
+    if (floor_sf > 0 && top_sf > floor_sf                       // 0 = single-SF radio: nothing to sweep
+        && (_next_coldstart_advert == 0 || millisHasNowPassed(_next_coldstart_advert))) {
+      for (uint8_t sf = floor_sf + 1; sf <= top_sf && n < 4; sf++) {
+        if (_radio->canRxSF(sf)) sfs[n++] = sf;   // never advertise on an SF we cannot hear
+      }
+      if (n > 0) {
+        _next_coldstart_advert = futureMillis(COLDSTART_SWEEP_INTERVAL_MILLIS);
+        MESH_DEBUG_PRINTLN("cold start: no contacts -> advert sweep over %d side SF(s)", n);
+      }
+    }
+  }
+
   for (int i = 0; i < n; i++) {
     mesh::Packet* pkt;
     if (_prefs.advert_loc_policy == ADVERT_LOC_NONE) {

@@ -49,6 +49,9 @@ public:
 
   virtual float getCurrentRSSI() =0;
   virtual uint8_t getSpreadingFactor() const { return LORA_SF; }
+  // RX window this radio demodulates. A single-SF radio's window is simply [sf, sf], CustomLR2021Wrapper overrides these with its wider window.
+  uint8_t getFloorRxSF() const override { return getSpreadingFactor(); }
+  uint8_t getTopRxSF() const override { return getSpreadingFactor(); }
   static uint16_t preambleLengthForSF(uint8_t sf) { return sf <= 8 ? 32 : 16; }
   void updatePreamble(uint8_t sf) { _preamble_sf = sf; _radio->setPreambleLength(preambleLengthForSF(sf)); }
 
