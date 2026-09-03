@@ -123,11 +123,24 @@ public:
   size_t getPacketLength(bool update) override {
     size_t len = LR2021::getPacketLength(update);
     uint32_t irq = getIrqFlags();
+  #if defined(MC_MOD_FLRC)
+    // FLRC has no LoRa header, so LORA_HDR_CRC_ERROR never fires. The equivalent bad-packet exits
+    // are a length error (payloadLen smaller than the incoming packet -- see startReceive) a CRC
+    // failure, or a sync-word match that then failed. Any of them leaves the receiver in a state
+    // recvRaw must restart from, so drop to a known-good standby exactly as the LoRa path does.
+    if (irq & (RADIOLIB_LR2021_IRQ_LEN_ERROR | RADIOLIB_LR2021_IRQ_CRC_ERROR |
+               RADIOLIB_LR2021_IRQ_SYNC_FAIL)) {
+      MESH_DEBUG_PRINTLN("LR2021/FLRC: len/crc/sync err (irq=0x%x), calling standby()",
+                         (unsigned)irq);
+      standby();
+    }
+  #else
     if (len == 0 && (irq & RADIOLIB_LR2021_IRQ_LORA_HDR_CRC_ERROR)) {
       // corrupted header: return to a known-good state; recvRaw restarts RX
       MESH_DEBUG_PRINTLN("LR2021: got header CRC err, calling standby()");
       standby();
     }
+  #endif
   #if defined(LR2021_MULTISF) && defined(RADIOLIB_GODMODE) && RADIOLIB_GODMODE
     // multi-SF / per-link ADR: record which detector (-> which SF) demodulated this packet
     if (irq & (RADIOLIB_LR2021_IRQ_RX_DONE | RADIOLIB_LR2021_IRQ_CRC_ERROR |
@@ -146,7 +159,16 @@ public:
   }
 
   int16_t startReceive() override {
-  #if defined(RADIOLIB_GODMODE) && RADIOLIB_GODMODE
+  #if defined(MC_MOD_FLRC)
+    // Re-assert max payload length before every RX. A TX leaves the chip's packet-length param at
+    // the last TX size (RadioLib stageMode, LR2021.cpp:1021) and the RX path only restores it for
+    // LoRa implicit mode -- so under FLRC a stale short value makes every longer incoming packet
+    // raise LEN_ERROR instead of RX_DONE. Same purpose as the LoRa branch below (fact V8), but the
+    // failure is harder: FLRC's length lives in the packet header, not an explicit LoRa header.
+    setFlrcPacketParams(this->preambleLengthGFSK, this->syncWordLength, 1, 0x01,
+                        /*fixedLength=*/false, this->crcLenGFSK,
+                        RADIOLIB_LR2021_MAX_PACKET_LENGTH);
+  #elif defined(RADIOLIB_GODMODE) && RADIOLIB_GODMODE
     // re-assert max payload length before every RX: a TX leaves the chip's
     // packet-length param at the last TX size, which would clip longer
     // incoming packets. Needs GODMODE (setLoRaPacketParams is private).
@@ -154,7 +176,7 @@ public:
                         RADIOLIB_LR2021_MAX_PACKET_LENGTH, this->crcTypeLoRa,
                         this->invertIQEnabled);
   #endif
-  #ifdef LR2021_MULTISF
+  #if defined(LR2021_MULTISF) && !defined(MC_MOD_FLRC)
     applyMultiSF();   // re-arm side detectors each RX arm (begin/setSpreadingFactor wipe them)
   #endif
     return LR2021::startReceive();
@@ -172,6 +194,27 @@ public:
   }
 
   uint8_t getRxBoostLevel() const { return _rx_boost_level; }
+
+#if defined(MC_MOD_FLRC)
+  // LR2021::getRSSI() dispatches on modem type and falls into an `else { return 0; }` for FLRC
+  // (LR2021.cpp getRSSI(bool,bool)) -- every packet would report 0 dBm and poison contact metrics
+  // and path scoring. GetFlrcPacketStatus carries the real values. rssi_avg (mean over the whole
+  // packet) is the closest analogue to LoRa's packet RSSI, so that is what we return; rssi_sync
+  // (latched at sync-word detection) is exposed separately for diagnostics, because
+  // "synced then lost the packet" and "never synced" are different failures.
+  float getRSSI() override {
+    float avg = 0.0f, sync = 0.0f;
+    if (getFlrcPacketStatus(nullptr, &avg, &sync, nullptr) == RADIOLIB_ERR_NONE) return avg;
+    return -128.0f;   // status read failed: report an implausible floor, never a plausible 0 dBm
+  }
+
+  // rssi_sync of the last packet, for the diagnostics path only.
+  float getSyncRSSI() {
+    float avg = 0.0f, sync = 0.0f;
+    if (getFlrcPacketStatus(nullptr, &avg, &sync, nullptr) == RADIOLIB_ERR_NONE) return sync;
+    return -128.0f;
+  }
+#endif
 
   uint8_t primarySF() const { return spreadingFactor; }
   float currentBandwidthKhz() const { return bandwidthKhz; }   // for LDRO-vs-BW checks outside the class
