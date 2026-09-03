@@ -21,6 +21,42 @@
 #define LORA_CR_2G4        5
 #define LORA_TX_POWER_2G4  12       /* dBm — HF PA maximum */
 
+/* ---- FLRC presets (-DMC_MOD_FLRC=ON) -------------------------------------------------------
+ * As with the LoRa params below, the REAL source of these is CMakeLists.txt (global -D flags):
+ * RadioLibWrappers.h expands LORA_SF in translation units that never include this header. The
+ * block below is only a fallback so tooling (clangd/IDE) parsing this header standalone sees
+ * consistent values -- editing it does NOT change the build.
+ *
+ * Bitrate rationale (why these two, and not the fastest the chip offers): this board has no TCXO
+ * -- nothing configures one, and both bring-up paths pass tcxoVoltage = 0 -- so we depend on the
+ * 32 MHz XTAL, spec'd at +/-10 ppm over temperature plus +/-10 ppm aging (datasheet Table 3-24).
+ * Datasheet Table 18-3 gives a TOTAL-LINK frequency-error budget; halved for a per-radio figure,
+ * both presets here need +/-14.4 ppm/radio, which a compliant fresh crystal meets. 2.4 GHz at
+ * 260 kbps would need +/-5.2 ppm/radio and is NOT reachable without a TCXO -- which is why the
+ * 2G4 preset is 650 kbps, trading 4.5 dB of sensitivity for 2.8x the frequency-error headroom.
+ * Full operating-point table and sources: docs/flrc_lr2021.md
+ */
+#ifdef MC_MOD_FLRC
+  #ifndef MC_FLRC_BR
+  #define MC_FLRC_BR  260                     /* kbps, integer; sub-GHz default (2G4 uses 650) */
+  #endif
+  #ifndef MC_FLRC_CR
+  #define MC_FLRC_CR  RADIOLIB_FLRC_CR_1_2
+  #endif
+  #ifndef MC_FLRC_PREAMBLE_BITS
+  #define MC_FLRC_PREAMBLE_BITS  16           /* BITS, must be a multiple of 4 */
+  #endif
+  #ifndef MC_FLRC_SYNCWORD
+  #define MC_FLRC_SYNCWORD  0x4D435246UL      /* "MCRF" */
+  #endif
+  #ifndef MC_FLRC_AIRTIME_FLOOR_MS
+  #define MC_FLRC_AIRTIME_FLOOR_MS  2
+  #endif
+  #ifndef MC_FLRC_RSSI_FLOOR
+  #define MC_FLRC_RSSI_FLOOR  (-111.0f)       /* 260 kbps sub-GHz, 1% PER (DS Table 3-12) */
+  #endif
+#endif
+
 /* LoRa boot defaults: MeshCore EU sub-GHz canon, unless the build defines MC_BAND_2G4 (see
  * CMakeLists), which boots straight onto the 2.4 GHz preset above. 865 MHz stays the normal
  * build; a 2G4 build needs no app interaction (and the choice persists in prefs). The app

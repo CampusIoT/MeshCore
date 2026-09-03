@@ -78,9 +78,82 @@ target_compile_definitions(app PRIVATE
   MAX_LORA_TX_POWER=22)
 
 # 2.4 GHz band preset (-DMC_BAND_2G4=ON): 2450 MHz / 500 kHz / SF8 / CR5, TX clamped to +12 dBm.
-option(MC_BAND_2G4 "Boot on the 2.4 GHz LoRa preset instead of sub-GHz" OFF)
-# LoRa boot params are global -D flags (core headers expand LORA_SF in TUs that never see target.h).
-if(MC_BAND_2G4)
+option(MC_BAND_2G4 "Boot on the 2.4 GHz preset instead of sub-GHz" OFF)
+# FLRC modem instead of LoRa CSS (-DMC_MOD_FLRC=ON); composes with MC_BAND_2G4.
+# Design, datasheet facts and the bitrate rationale: docs/flrc_lr2021.md
+option(MC_MOD_FLRC "Use FLRC modulation instead of LoRa CSS (LR2021)" OFF)
+
+# Boot params are global -D flags (core headers expand LORA_SF in TUs that never see target.h).
+# FLRC builds still define LORA_BW/SF/CR because RadioLibWrappers.h expands LORA_SF; the FLRC code
+# paths ignore them. Every FLRC RF number below is from docs/flrc_lr2021.md's operating-point table
+# (LR20xx datasheet Rev 2.1, Tables 3-12 / 3-13 / 18-1 / 18-3) -- do not tune these by guesswork.
+if(MC_MOD_FLRC)
+  if(LR2021_MULTISF)
+    message(FATAL_ERROR
+      "MC_MOD_FLRC and LR2021_MULTISF are mutually exclusive: LoRa side detectors do not exist "
+      "in the FLRC modem. Build one or the other.")
+  endif()
+
+  # Tunables, each overridable on the west command line.
+  if(NOT DEFINED MC_FLRC_CR)
+    set(MC_FLRC_CR RADIOLIB_FLRC_CR_1_2)  # most robust; CR=1 is "not recommended" (DS 18.1.2)
+  endif()
+  if(NOT DEFINED MC_FLRC_PREAMBLE_BITS)
+    set(MC_FLRC_PREAMBLE_BITS 16)         # BITS, multiple of 4 (DS 18.4.2 encodes 4*(n+1) bits)
+  endif()
+  if(NOT DEFINED MC_FLRC_SYNCWORD)
+    set(MC_FLRC_SYNCWORD 0x4D435246UL)    # "MCRF" -- FLRC analogue of the private LoRa sync word
+  endif()
+  if(NOT DEFINED MC_FLRC_AIRTIME_FLOOR_MS)
+    set(MC_FLRC_AIRTIME_FLOOR_MS 2)       # see docs/flrc_lr2021.md assumption A5
+  endif()
+
+  if(MC_BAND_2G4)
+    if(NOT DEFINED MC_FLRC_BR)
+      set(MC_FLRC_BR 650)                 # kbps; BW 740 kHz; sens -104 dBm; freq tol +/-70 kHz
+    endif()
+    if(NOT DEFINED MC_FLRC_RSSI_FLOOR)
+      set(MC_FLRC_RSSI_FLOOR -104.0f)     # 650 kbps @2.4 GHz, 1% PER (DS Table 3-13)
+    endif()
+    target_compile_definitions(app PRIVATE MC_BAND_2G4=1
+      LORA_FREQ=2425.0f LORA_BW=500.0f LORA_SF=8 LORA_CR=5 LORA_TX_POWER=12)
+    message(STATUS "MeshCore: FLRC on 2.4 GHz (2425 MHz / ${MC_FLRC_BR} kbps)")
+  else()
+    if(NOT DEFINED MC_FLRC_BR)
+      set(MC_FLRC_BR 260)                 # kbps; BW 307 kHz; sens -111 dBm; freq tol +/-25 kHz
+    endif()
+    if(NOT DEFINED MC_FLRC_RSSI_FLOOR)
+      set(MC_FLRC_RSSI_FLOOR -111.0f)     # 260 kbps sub-GHz, 1% PER (DS Table 3-12)
+    endif()
+    target_compile_definitions(app PRIVATE
+      LORA_FREQ=869.618f LORA_BW=62.5f LORA_SF=8 LORA_CR=5 LORA_TX_POWER=22)
+    message(STATUS "MeshCore: FLRC on sub-GHz (869.618 MHz / ${MC_FLRC_BR} kbps)")
+  endif()
+
+  # Datasheet packet-format rules enforced at CONFIGURE time, so a bad -D combination fails the
+  # build instead of silently violating the spec on air (DS Tables 3-12/3-13 minimum preamble).
+  math(EXPR _flrc_pre_mod4 "${MC_FLRC_PREAMBLE_BITS} % 4")
+  if(NOT _flrc_pre_mod4 EQUAL 0)
+    message(FATAL_ERROR
+      "MC_FLRC_PREAMBLE_BITS (${MC_FLRC_PREAMBLE_BITS}) must be a multiple of 4 -- the datasheet "
+      "field encodes 4*(n+1) bits (DS 18.4.2).")
+  endif()
+  if(MC_FLRC_BR GREATER_EQUAL 2600 AND MC_FLRC_PREAMBLE_BITS LESS 24)
+    message(FATAL_ERROR
+      "FLRC at ${MC_FLRC_BR} kbps requires MC_FLRC_PREAMBLE_BITS >= 24 (DS Table 3-12/3-13).")
+  elseif(MC_FLRC_BR GREATER_EQUAL 2080 AND MC_FLRC_PREAMBLE_BITS LESS 20)
+    message(FATAL_ERROR
+      "FLRC at ${MC_FLRC_BR} kbps requires MC_FLRC_PREAMBLE_BITS >= 20 (DS Table 3-12/3-13).")
+  endif()
+
+  target_compile_definitions(app PRIVATE MC_MOD_FLRC=1
+    MC_FLRC_BR=${MC_FLRC_BR}
+    MC_FLRC_CR=${MC_FLRC_CR}
+    MC_FLRC_PREAMBLE_BITS=${MC_FLRC_PREAMBLE_BITS}
+    MC_FLRC_SYNCWORD=${MC_FLRC_SYNCWORD}
+    MC_FLRC_AIRTIME_FLOOR_MS=${MC_FLRC_AIRTIME_FLOOR_MS}
+    MC_FLRC_RSSI_FLOOR=${MC_FLRC_RSSI_FLOOR})
+elseif(MC_BAND_2G4)
   target_compile_definitions(app PRIVATE MC_BAND_2G4=1
     LORA_FREQ=2450.0f LORA_BW=500.0f LORA_SF=8 LORA_CR=5 LORA_TX_POWER=12)
   message(STATUS "MeshCore: building for 2.4 GHz band (2450 MHz / 500 kHz / SF8 / CR5)")
