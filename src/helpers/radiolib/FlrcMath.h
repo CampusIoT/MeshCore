@@ -33,10 +33,12 @@ inline float flrcPacketScore(float rssi_dbm, float floor_dbm, int packet_len) {
   if (q > 1.0f) q = 1.0f;
 
   float penalty = 1.0f - (float)packet_len / 256.0f;
+  // Sole negativity guard. The early return above makes q > 0 strictly, so sign(score) follows
+  // sign(penalty) -- a second `score < 0` check downstream would be unreachable AND would make this
+  // clamp untestable through the public signature, so there deliberately isn't one.
   if (penalty < 0.0f) penalty = 0.0f;
 
   float score = q * penalty;
-  if (score < 0.0f) return 0.0f;
   return score > 1.0f ? 1.0f : score;
 }
 
