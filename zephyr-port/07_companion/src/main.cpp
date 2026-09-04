@@ -141,8 +141,11 @@ int main(void)
 			       the_mesh.getNodePrefs()->node_name, InternalFS.exists("/new_prefs"));
 		}
 
-#ifdef LR2021_MULTISF
-		/* multi-SF diagnostic: poll the LR2021 RX health counters every ~2 s (prints on change) */
+#if defined(LR2021_MULTISF) || defined(MC_MOD_FLRC)
+		/* Radio RX-health counters, polled every ~2 s (prints only on change). Both modems need
+		 * this: multi-SF reads the LoRa side-detector counters, FLRC reads GetFlrcRxStats where
+		 * lenErr is the tell for a stale payloadLen after a TX (see CustomLR2021::startReceive).
+		 * The two flags are mutually exclusive (CMake FATAL_ERROR), so exactly one applies. */
 		static int64_t last_rxstats;
 		if (k_uptime_get() - last_rxstats >= 2000) {
 			last_rxstats = k_uptime_get();
