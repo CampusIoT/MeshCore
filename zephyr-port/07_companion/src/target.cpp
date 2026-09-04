@@ -46,6 +46,38 @@ static bool radio_bringup(float freq, float bw, uint8_t sf, uint8_t cr)
 {
 	for (int attempt = 0; attempt < 8; attempt++) {
 
+#ifdef MC_MOD_FLRC
+		(void)bw; (void)sf; (void)cr;   /* FLRC has no SF/BW/CR */
+		/* NOTE: the deprecated parameter overload is used deliberately. beginFLRC(ConfigFLRC_t)
+		 * cannot set tcxoVoltage -- the struct has no such field -- so it would leave the member
+		 * at its 1.6 V default and SetTcxoMode would fail with -706/-707 on this XTAL-only board.
+		 * This overload's last argument is tcxoVoltage; 0.0f skips SetTcxoMode, exactly as the
+		 * LoRa begin() call below does. */
+		int16_t st = s_lora.beginFLRC(freq, (uint16_t)(MC_FLRC_BR), MC_FLRC_CR,
+					      clamp_tx_for_band(freq, s_req_dbm),
+					      MC_FLRC_PREAMBLE_BITS, RADIOLIB_SHAPING_0_5,
+					      /*tcxoVoltage=*/0.0f);
+		if (st == RADIOLIB_ERR_NONE) {
+			/* 32-bit MeshCore FLRC sync word; RadioLib's setSyncWord() handles the FLRC case
+			 * (it sets syncWordLength and re-issues SetFlrcPacketParams). */
+			uint8_t sw[4] = {
+				(uint8_t)((MC_FLRC_SYNCWORD >> 24) & 0xFF),
+				(uint8_t)((MC_FLRC_SYNCWORD >> 16) & 0xFF),
+				(uint8_t)((MC_FLRC_SYNCWORD >>  8) & 0xFF),
+				(uint8_t)( MC_FLRC_SYNCWORD        & 0xFF),
+			};
+			st = s_lora.setSyncWord(sw, sizeof(sw));
+			if (st == RADIOLIB_ERR_NONE) {
+				s_lora.setCRC(2);         /* 2-byte CRC (DS 18.2.1 allows 0/2/3/4) */
+				s_lora.variablePacketLengthMode(RADIOLIB_LR2021_MAX_PACKET_LENGTH);
+				/* the datasheet's FLRC sensitivity figures assume rx_boost = 7 */
+				s_lora.setRxBoostedGainMode(LR2021_RX_BOOST_LEVEL);
+			} else {
+				printk("radio: FLRC setSyncWord failed (%d)\n", st);
+				/* fall through: the shared error path below resets and retries */
+			}
+		}
+#else
 		int16_t st = s_lora.begin(freq, bw, sf, cr,
 					  RADIOLIB_LR2021_LORA_SYNC_WORD_PRIVATE,
 					  clamp_tx_for_band(freq, s_req_dbm), 16, /*tcxoVoltage=*/0.0f);
@@ -55,6 +87,9 @@ static bool radio_bringup(float freq, float bw, uint8_t sf, uint8_t cr)
 			s_lora.setCRC(2);
 			s_lora.setRxBoostedGainMode(LR2021_RX_BOOST_LEVEL);
 			s_lora.applyMultiSF();                   /* arm side detectors (no-op unless -DLR2021_MULTISF) */
+		}
+#endif
+		if (st == RADIOLIB_ERR_NONE) {
 			int16_t rx = s_lora.startReceive();      /* the operation that fails on a bad boot */
 			if (rx == RADIOLIB_ERR_NONE) {
 				s_lora.standby();                /* idle; the wrapper arms RX in its loop */
@@ -91,10 +126,18 @@ void radio_set_params(float freq, float bw, uint8_t sf, uint8_t cr)
 	bool band_changed = (freq > MC_HF_CUTOFF_MHZ) != (s_freq > MC_HF_CUTOFF_MHZ);
 	s_lora.standby();
 	int16_t st = s_lora.setFrequency(freq);     /* recalibrates the front-end for the band */
+#ifdef MC_MOD_FLRC
+	/* bw/sf/cr carry no FLRC meaning (bandwidth follows the bitrate, datasheet Table 18-1) and
+	 * are deliberately dropped rather than reinterpreted -- the bitrate is a build-time choice
+	 * because it is constrained by the board's crystal accuracy, not by app preference. */
+	printk("radio_set_params/FLRC: freq %u kHz applied; ignored bw=%u kHz sf%u cr%u\n",
+	       (unsigned)(freq * 1000.0f), (unsigned)(bw * 1000.0f), sf, cr);
+#else
 	if (st == RADIOLIB_ERR_NONE) st = s_lora.setBandwidth(bw);
 	if (st == RADIOLIB_ERR_NONE) st = s_lora.setSpreadingFactor(sf);
 	if (st == RADIOLIB_ERR_NONE) st = s_lora.setCodingRate(cr);
 	if (st == RADIOLIB_ERR_NONE) s_lora.applyMultiSF();  /* re-arm side detectors for the new floor SF/BW */
+#endif
 	s_freq = freq;
 	if (band_changed) s_lora.setOutputPower(clamp_tx_for_band(freq, s_req_dbm));
 	s_radio.begin();   /* reset wrapper -> dispatcher re-arms RX (startReceive) on the new config */
@@ -120,7 +163,11 @@ void radio_set_tx_power(int8_t dbm)
  * to hand control back to that policy. Exposed for a future adaptive-SF layer to drive. */
 void radio_set_tx_sf(uint8_t sf)
 {
+#ifdef MC_MOD_FLRC
+	(void)sf;   /* no spreading factor in FLRC */
+#else
 	s_radio.setTxSpreadingFactor(sf);
+#endif
 }
 
 /* Periodic LoRa RX health counters (LR2021 internal stats, aggregated over the primary + side
@@ -130,6 +177,19 @@ void radio_set_tx_sf(uint8_t sf)
  * flat => healthy reception. Counters are cumulative since boot. GODMODE exposes getLoRaRxStats. */
 void radio_log_rx_stats(void)
 {
+#ifdef MC_MOD_FLRC
+	/* FLRC counters (GetFlrcRxStats, DS 18.4.3): lenError is the tell for a stale payloadLen
+	 * after a TX -- the exact failure CustomLR2021::startReceive()'s re-assert prevents. */
+	static uint16_t p_rx, p_crc, p_len;
+	static bool primed;
+	uint16_t rx = 0, crcErr = 0, lenErr = 0;
+	if (s_lora.getFlrcRxStats(&rx, &crcErr, &lenErr) != RADIOLIB_ERR_NONE) return;
+	if (primed && rx == p_rx && crcErr == p_crc && lenErr == p_len) return;
+	p_rx = rx; p_crc = crcErr; p_len = lenErr; primed = true;
+	printk("rx-stats/FLRC: rx=%u crcErr=%u lenErr=%u rssiAvg=%d rssiSync=%d br=%ukbps\n",
+	       rx, crcErr, lenErr, (int)s_lora.getRSSI(), (int)s_lora.getSyncRSSI(),
+	       (unsigned)(MC_FLRC_BR));
+#else
 	static uint16_t p_total, p_crc, p_hdr, p_false;
 	static bool primed;
 	uint16_t total = 0, crcErr = 0, hdrErr = 0, falseSync = 0;
@@ -139,6 +199,7 @@ void radio_log_rx_stats(void)
 	p_total = total; p_crc = crcErr; p_hdr = hdrErr; p_false = falseSync; primed = true;
 	printk("rx-stats: rx=%u crcErr=%u hdrErr=%u falseSync=%u floorSF%u\n",
 	       total, crcErr, hdrErr, falseSync, s_lora.primarySF());
+#endif
 }
 
 #ifdef MULTISF_ABTEST
