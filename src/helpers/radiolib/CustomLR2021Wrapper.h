@@ -3,6 +3,10 @@
 #include "CustomLR2021.h"
 #include "RadioLibWrappers.h"
 
+#if defined(MC_MOD_FLRC)
+  #include "FlrcMath.h"
+#endif
+
 // MeshCore wrapper for the LR2021. Implements the RadioLibWrapper hooks the mesh
 // engine needs, using the LR2021's RadioLib API (getRssiInst / getRSSI / getSNR /
 // boosted-gain). doResetAGC() is left to the base-class default for now; add an
@@ -16,13 +20,36 @@ public:
   CustomLR2021Wrapper(CustomLR2021& radio, mesh::MainBoard& board)
     : RadioLibWrapper(radio, board) { }
 
+#if defined(MC_MOD_FLRC)
+  // RadioLibWrapper::begin() derives the preamble from preambleLengthForSF(LORA_SF) -- 32 for the
+  // SF8 that FLRC builds still define for the core headers. Under FLRC that is 32 BITS of AGC
+  // preamble, which silently overrides MC_FLRC_PREAMBLE_BITS and would leave this node's TX/RX
+  // preamble disagreeing with a peer's after the first transmit (onSendFinished restores ours).
+  // Re-assert ours after the base class runs. begin() is also re-run by radio_set_params(), so
+  // this has to be an override rather than a one-shot fixup at init.
+  void begin() override {
+    RadioLibWrapper::begin();
+    _radio->setPreambleLength(MC_FLRC_PREAMBLE_BITS);
+  }
+#endif
+
   void setParams(float freq, float bw, uint8_t sf, uint8_t cr) override {
+  #if defined(MC_MOD_FLRC)
+    // FLRC has no spreading factor, and its bandwidth is implied by the bitrate (datasheet
+    // Table 18-1) -- there is nothing honest to map bw/sf/cr onto, so they are dropped rather
+    // than reinterpreted. Frequency IS meaningful and is applied, so the app can still retune
+    // the channel (including across the 1500 MHz band boundary, which target.cpp handles).
+    ((CustomLR2021 *)_radio)->setFrequency(freq);
+    MESH_DEBUG_PRINTLN("LR2021/FLRC: setParams freq=%d kHz applied; bw/sf/cr ignored (%d/%u/%u)",
+                       (int)(freq * 1000.0f), (int)(bw * 1000.0f), (unsigned)sf, (unsigned)cr);
+  #else
     ((CustomLR2021 *)_radio)->setFrequency(freq);
     ((CustomLR2021 *)_radio)->setSpreadingFactor(sf);
     ((CustomLR2021 *)_radio)->setBandwidth(bw);
     ((CustomLR2021 *)_radio)->setCodingRate(cr);
     ((CustomLR2021 *)_radio)->applyMultiSF();   // any SF/BW change wipes the side detectors: re-arm for the new floor
     updatePreamble(sf);
+  #endif
   }
 
   // Manual TX-SF override on top of the per-packet policy: forces every send to `sf` (should be >
@@ -49,6 +76,11 @@ public:
   }
 
   bool startSendRaw(const uint8_t* bytes, int len) override {
+  #if defined(MC_MOD_FLRC)
+    // No per-packet modulation switching in FLRC: there is no SF, and MESH_MULTISF cannot be set
+    // in an FLRC build (CMake FATAL_ERROR), so nothing ever populates _pkt_sf.
+    return RadioLibWrapper::startSendRaw(bytes, len);
+  #else
     uint8_t sf = _man_sf ? _man_sf : (_pkt_sf ? _pkt_sf : policyTxSF(bytes, len));
     uint8_t floor_sf = ((CustomLR2021 *)_radio)->primarySF();
     LR2021_MSF_LOG("tx-pkt: sf=%u (%s) len=%d\n", sf ? sf : floor_sf,
@@ -61,19 +93,40 @@ public:
     bool ok = RadioLibWrapper::startSendRaw(bytes, len);
     if (!ok) { ((CustomLR2021 *)_radio)->restoreRxSF(); _pkt_sf = 0; }  // failure skips onSendFinished()
     return ok;
+  #endif
   }
 
   // SF-aware airtime: the Dispatcher's send timeout and duty-cycle accounting must reflect the
   // SF this packet will ACTUALLY use (~2x airtime per SF step above the floor). Without this a
   // floor-based estimate set a timeout shorter than the real transmission and truncated it.
   uint32_t getEstAirtimeFor(int len_bytes) override {
+  #if defined(MC_MOD_FLRC)
+    // RadioLibWrapper::getEstAirtimeFor truncates getTimeOnAir()'s microseconds to milliseconds,
+    // which returns 0 for ordinary small FLRC packets (a 16-byte packet is 611 us at 650 kbps).
+    // Zero airtime zeroes the Dispatcher's TX timeout and the CSMA retransmit jitter. Ceiling-
+    // divide and floor instead -- docs/flrc_lr2021.md fact F5.
+    return mc_flrc::flrcAirtimeMs((uint32_t)_radio->getTimeOnAir(len_bytes),
+                                  MC_FLRC_AIRTIME_FLOOR_MS);
+  #else
     uint32_t t = RadioLibWrapper::getEstAirtimeFor(len_bytes);   // at the floor modulation
     uint8_t sf = _man_sf ? _man_sf : _pkt_sf;
     uint8_t floor_sf = ((CustomLR2021 *)_radio)->primarySF();
     if (sf > floor_sf) t <<= (sf - floor_sf);
     else if (sf && sf < floor_sf) t >>= (floor_sf - sf);
     return t;
+  #endif
   }
+
+#if defined(MC_MOD_FLRC)
+  // FLRC reports no SNR (LR2021::getSNR() returns 0 for every non-LoRa modem), so the base
+  // class's per-SF SNR-threshold table would rate every FLRC packet as near-perfect regardless
+  // of link quality. Score on RSSI margin above the configured sensitivity floor instead. The
+  // `snr` argument is ignored -- it is always 0 here.
+  float packetScore(float snr, int packet_len) override {
+    (void)snr;
+    return mc_flrc::flrcPacketScore(getLastRSSI(), MC_FLRC_RSSI_FLOOR, packet_len);
+  }
+#endif
 
 #ifdef LR2021_MULTISF
   // per-link ADR hooks (mesh::Radio): the Dispatcher stamps each outbound packet's
@@ -105,9 +158,15 @@ public:
 
   void onSendFinished() override {
     RadioLibWrapper::onSendFinished();                 // finishTransmit() -> standby
+  #if defined(MC_MOD_FLRC)
+    // FLRC preamble is measured in BITS and must be a multiple of 4 (datasheet 18.4.2 encodes
+    // 4*(n+1) bits); the LoRa branch's bare 16 happens to be legal but means something different.
+    _radio->setPreambleLength(MC_FLRC_PREAMBLE_BITS);
+  #else
     ((CustomLR2021 *)_radio)->restoreRxSF();           // restore floor SF + side detectors before RX resumes
     _pkt_sf = 0;                                       // per-packet SF is consumed by this send
     _radio->setPreambleLength(16);  // overcomes weird issues with small and big pkts
+  #endif
   }
 
   float getLastRSSI() const override { return ((CustomLR2021 *)_radio)->getRSSI(); }
