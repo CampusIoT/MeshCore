@@ -87,6 +87,17 @@ option(MC_MOD_FLRC "Use FLRC modulation instead of LoRa CSS (LR2021)" OFF)
 # FLRC builds still define LORA_BW/SF/CR because RadioLibWrappers.h expands LORA_SF; the FLRC code
 # paths ignore them. Every FLRC RF number below is from docs/flrc_lr2021.md's operating-point table
 # (LR20xx datasheet Rev 2.1, Tables 3-12 / 3-13 / 18-1 / 18-3) -- do not tune these by guesswork.
+
+# Per-band LoRa-macro values shared by the LoRa and FLRC builds. LORA_FREQ is deliberately NOT here:
+# it is the one value that differs between them at 2.4 GHz (LoRa boots 2450, FLRC 2425 -- a DC-100%
+# ISM2400 channel), so each branch sets its own. Hoisting these four keeps the four branches from
+# drifting apart; hoisting the frequency would silently retune FLRC to the LoRa centre.
+if(MC_BAND_2G4)
+  set(_MC_LORA_MACROS LORA_BW=500.0f LORA_SF=8 LORA_CR=5 LORA_TX_POWER=12)
+else()
+  set(_MC_LORA_MACROS LORA_BW=62.5f LORA_SF=8 LORA_CR=5 LORA_TX_POWER=22)
+endif()
+
 if(MC_MOD_FLRC)
   if(LR2021_MULTISF)
     message(FATAL_ERROR
@@ -96,6 +107,9 @@ if(MC_MOD_FLRC)
 
   # Tunables, each overridable on the west command line.
   if(NOT DEFINED MC_FLRC_CR)
+    # NOTE: unlike its numeric MC_FLRC_* siblings this is a RadioLib enum TOKEN, resolved at C++
+    # preprocess time -- so any consumer must include RadioLib before expanding MC_FLRC_CR. Today the
+    # only consumer is target.cpp, which gets it via CustomLR2021Wrapper.h -> CustomLR2021.h.
     set(MC_FLRC_CR RADIOLIB_FLRC_CR_1_2)  # most robust; CR=1 is "not recommended" (DS 18.1.2)
   endif()
   if(NOT DEFINED MC_FLRC_PREAMBLE_BITS)
@@ -116,7 +130,7 @@ if(MC_MOD_FLRC)
       set(MC_FLRC_RSSI_FLOOR -104.0f)     # 650 kbps @2.4 GHz, 1% PER (DS Table 3-13)
     endif()
     target_compile_definitions(app PRIVATE MC_BAND_2G4=1
-      LORA_FREQ=2425.0f LORA_BW=500.0f LORA_SF=8 LORA_CR=5 LORA_TX_POWER=12)
+      LORA_FREQ=2425.0f ${_MC_LORA_MACROS})
     message(STATUS "MeshCore: FLRC on 2.4 GHz (2425 MHz / ${MC_FLRC_BR} kbps)")
   else()
     if(NOT DEFINED MC_FLRC_BR)
@@ -126,8 +140,17 @@ if(MC_MOD_FLRC)
       set(MC_FLRC_RSSI_FLOOR -111.0f)     # 260 kbps sub-GHz, 1% PER (DS Table 3-12)
     endif()
     target_compile_definitions(app PRIVATE
-      LORA_FREQ=869.618f LORA_BW=62.5f LORA_SF=8 LORA_CR=5 LORA_TX_POWER=22)
+      LORA_FREQ=869.618f ${_MC_LORA_MACROS})
     message(STATUS "MeshCore: FLRC on sub-GHz (869.618 MHz / ${MC_FLRC_BR} kbps)")
+    # A3 (docs/flrc_lr2021.md): 307 kHz is FLRC's NARROWEST occupied bandwidth and still exceeds a
+    # 250 kHz EU 863-870 channel. This preset is what plain -DMC_MOD_FLRC=ON selects, and it is a CI
+    # matrix entry, so it builds green and looks finished. CMake cannot settle a regulatory question
+    # -- it can refuse to be silent about it.
+    message(WARNING
+      "FLRC sub-GHz preset selected: 869.618 MHz, ${MC_FLRC_BR} kbps, ~307 kHz occupied bandwidth. "
+      "docs/flrc_lr2021.md assumption A3 is UNRESOLVED -- 307 kHz exceeds a 250 kHz EU 863-870 "
+      "channel. Confirm your regulatory sub-band before transmitting. Add -DMC_BAND_2G4=ON for the "
+      "ISM2400 preset, which carries no such question.")
   endif()
 
   # Datasheet packet-format rules enforced at CONFIGURE time, so a bad -D combination fails the
@@ -155,11 +178,11 @@ if(MC_MOD_FLRC)
     MC_FLRC_RSSI_FLOOR=${MC_FLRC_RSSI_FLOOR})
 elseif(MC_BAND_2G4)
   target_compile_definitions(app PRIVATE MC_BAND_2G4=1
-    LORA_FREQ=2450.0f LORA_BW=500.0f LORA_SF=8 LORA_CR=5 LORA_TX_POWER=12)
+    LORA_FREQ=2450.0f ${_MC_LORA_MACROS})
   message(STATUS "MeshCore: building for 2.4 GHz band (2450 MHz / 500 kHz / SF8 / CR5)")
 else()
   target_compile_definitions(app PRIVATE
-    LORA_FREQ=869.618f LORA_BW=62.5f LORA_SF=8 LORA_CR=5 LORA_TX_POWER=22)
+    LORA_FREQ=869.618f ${_MC_LORA_MACROS})
 endif()
 
 # Multi-SF receive: LR2021 side detectors above the floor SF decode packets across an SF window
