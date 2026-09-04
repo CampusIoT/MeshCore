@@ -38,6 +38,10 @@ jobs:
             extra_args: ''
           - band: 2g4
             extra_args: '-- -DMC_BAND_2G4=ON'
+          - band: subghz-flrc
+            extra_args: '-- -DMC_MOD_FLRC=ON'
+          - band: 2g4-flrc
+            extra_args: '-- -DMC_MOD_FLRC=ON -DMC_BAND_2G4=ON'
     steps:
       - uses: actions/checkout@v4
 
