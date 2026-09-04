@@ -62,6 +62,14 @@ class CustomLR2021 : public LR2021 {
   uint8_t _det_sf[4] = { 0 }; // SF per detector index (0=main/floor, 1..3=side detectors)
   uint8_t _last_rx_sf = 0;    // SF the last good packet was demodulated on (per-link ADR)
 #endif
+#if defined(MC_MOD_FLRC)
+  // One GetFlrcPacketStatus read feeding both RSSI accessors. On failure both outputs are left at the
+  // caller's initialised sentinel, so a failed status read can never be mistaken for a real 0 dBm.
+  void readFlrcRssi(float* avg, float* sync) {
+    float a = 0.0f, s = 0.0f;
+    if (getFlrcPacketStatus(nullptr, &a, &s, nullptr) == RADIOLIB_ERR_NONE) { *avg = a; *sync = s; }
+  }
+#endif
 
 public:
   CustomLR2021(Module *mod) : LR2021(mod) { }
@@ -124,15 +132,21 @@ public:
     size_t len = LR2021::getPacketLength(update);
     uint32_t irq = getIrqFlags();
   #if defined(MC_MOD_FLRC)
-    // FLRC has no LoRa header, so LORA_HDR_CRC_ERROR never fires. The equivalent bad-packet exits
-    // are a length error (payloadLen smaller than the incoming packet -- see startReceive) a CRC
-    // failure, or a sync-word match that then failed. Any of them leaves the receiver in a state
-    // recvRaw must restart from, so drop to a known-good standby exactly as the LoRa path does.
+    // FLRC has no LoRa header, so LORA_HDR_CRC_ERROR never fires. The equivalent bad-packet exits are
+    // a length error (payloadLen smaller than the incoming packet -- see startReceive), a CRC failure,
+    // or a sync-word match that then failed.
+    //
+    // Zeroing len is load-bearing, not defensive: recvRaw() only skips readData() when len == 0, and
+    // LR2021::readData() screens ONLY for CRC_ERROR -- it never inspects LEN_ERROR or SYNC_FAIL. So on
+    // either of those two a nonzero len would make readData() return ERR_NONE and the mesh would parse
+    // RX-FIFO garbage as a real packet. standby() resets the chip's mode, not the data path. (The LoRa
+    // branch below needs no such assignment because it only fires when len is already 0.)
     if (irq & (RADIOLIB_LR2021_IRQ_LEN_ERROR | RADIOLIB_LR2021_IRQ_CRC_ERROR |
                RADIOLIB_LR2021_IRQ_SYNC_FAIL)) {
-      MESH_DEBUG_PRINTLN("LR2021/FLRC: len/crc/sync err (irq=0x%x), calling standby()",
-                         (unsigned)irq);
-      standby();
+      MESH_DEBUG_PRINTLN("LR2021/FLRC: len/crc/sync err (irq=0x%x len=%u), dropping packet",
+                         (unsigned)irq, (unsigned)len);
+      standby();   // known-good state; recvRaw restarts RX
+      len = 0;     // suppress the read: this packet must never reach the mesh
     }
   #else
     if (len == 0 && (irq & RADIOLIB_LR2021_IRQ_LORA_HDR_CRC_ERROR)) {
@@ -165,6 +179,9 @@ public:
     // LoRa implicit mode -- so under FLRC a stale short value makes every longer incoming packet
     // raise LEN_ERROR instead of RX_DONE. Same purpose as the LoRa branch below (fact V8), but the
     // failure is harder: FLRC's length lives in the packet header, not an explicit LoRa header.
+    //
+    // sync_tx=1 and sync_match=0x01 per LR20xx datasheet Rev 2.1 SS18.4.2: 1 selects "use Syncword 1"
+    // and 0x01 is MATCH_1 (search only the first sync word).
     setFlrcPacketParams(this->preambleLengthGFSK, this->syncWordLength, 1, 0x01,
                         /*fixedLength=*/false, this->crcLenGFSK,
                         RADIOLIB_LR2021_MAX_PACKET_LENGTH);
@@ -197,22 +214,27 @@ public:
 
 #if defined(MC_MOD_FLRC)
   // LR2021::getRSSI() dispatches on modem type and falls into an `else { return 0; }` for FLRC
-  // (LR2021.cpp getRSSI(bool,bool)) -- every packet would report 0 dBm and poison contact metrics
-  // and path scoring. GetFlrcPacketStatus carries the real values. rssi_avg (mean over the whole
-  // packet) is the closest analogue to LoRa's packet RSSI, so that is what we return; rssi_sync
-  // (latched at sync-word detection) is exposed separately for diagnostics, because
-  // "synced then lost the packet" and "never synced" are different failures.
+  // (LR2021.cpp getRSSI(bool,bool)) -- every packet would report 0 dBm and poison contact metrics and
+  // path scoring. GetFlrcPacketStatus carries the real values (DS 18.4.4), so both accessors below read
+  // it through one helper: a single SPI round-trip serves either, or both for the same packet.
+  //
+  // rssi_avg is the mean over the whole packet, the closest analogue to LoRa's packet RSSI, so that is
+  // what getRSSI() reports. rssi_sync is latched at sync-word detection and is exposed separately for
+  // diagnostics, because "synced then lost the packet" and "never synced" are different failures --
+  // the latter is the signature of a crystal outside FLRC's frequency tolerance.
+  static constexpr float FLRC_RSSI_UNKNOWN = -128.0f;  // implausible floor, never a plausible 0 dBm
+
   float getRSSI() override {
-    float avg = 0.0f, sync = 0.0f;
-    if (getFlrcPacketStatus(nullptr, &avg, &sync, nullptr) == RADIOLIB_ERR_NONE) return avg;
-    return -128.0f;   // status read failed: report an implausible floor, never a plausible 0 dBm
+    float avg = FLRC_RSSI_UNKNOWN, sync = FLRC_RSSI_UNKNOWN;
+    readFlrcRssi(&avg, &sync);
+    return avg;
   }
 
   // rssi_sync of the last packet, for the diagnostics path only.
   float getSyncRSSI() {
-    float avg = 0.0f, sync = 0.0f;
-    if (getFlrcPacketStatus(nullptr, &avg, &sync, nullptr) == RADIOLIB_ERR_NONE) return sync;
-    return -128.0f;
+    float avg = FLRC_RSSI_UNKNOWN, sync = FLRC_RSSI_UNKNOWN;
+    readFlrcRssi(&avg, &sync);
+    return sync;
   }
 #endif
 
