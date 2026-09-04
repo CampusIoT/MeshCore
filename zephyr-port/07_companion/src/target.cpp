@@ -100,7 +100,14 @@ static bool radio_bringup(float freq, float bw, uint8_t sf, uint8_t cr)
 			}
 			printk("radio: begin ok but RX arm failed (%d), resetting\n", rx);
 		} else {
+#ifdef MC_MOD_FLRC
+			/* `st` may come from beginFLRC OR from the setSyncWord that follows it, so this
+			 * message deliberately says "bring-up" rather than "begin"; the inner printk above
+			 * names the failing step. */
+			printk("radio: FLRC bring-up failed (%d), resetting\n", st);
+#else
 			printk("radio: begin failed (%d), resetting\n", st);
+#endif
 		}
 		s_lora.reset();        /* full chip reset, then retry the whole bring-up */
 		k_msleep(50);

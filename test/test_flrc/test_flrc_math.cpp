@@ -55,8 +55,17 @@ TEST(FlrcScore, LongerPacketsScoreLower) {
               flrcPacketScore(-87.0f, -107.0f, 184));
 }
 
+TEST(FlrcScore, CollisionPenaltyClampsAtAndBeyondMaxLen) {
+    // At 256 the raw penalty (1 - len/256) is exactly 0; beyond it the penalty goes negative and
+    // must clamp, so the score can never be negative however strong the signal. MAX_TRANS_UNIT is
+    // 255, so this is a guard against a future caller, not a live path today.
+    EXPECT_FLOAT_EQ(0.0f, flrcPacketScore(-87.0f, -107.0f, 256));
+    EXPECT_FLOAT_EQ(0.0f, flrcPacketScore(-87.0f, -107.0f, 300));
+    EXPECT_FLOAT_EQ(0.0f, flrcPacketScore(-40.0f, -107.0f, 1024));
+}
+
 TEST(FlrcScore, StaysInUnitRange) {
-    for (int len = 0; len <= 255; len += 17) {
+    for (int len = 0; len <= 512; len += 17) {   // deliberately past the 256 penalty zero-crossing
         for (float r = -120.0f; r <= -40.0f; r += 7.0f) {
             float s = flrcPacketScore(r, -107.0f, len);
             EXPECT_GE(s, 0.0f);

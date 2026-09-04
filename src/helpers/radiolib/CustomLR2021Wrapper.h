@@ -34,16 +34,17 @@ public:
 #endif
 
   void setParams(float freq, float bw, uint8_t sf, uint8_t cr) override {
+    // Frequency is the one parameter meaningful to both modems, so it is applied unconditionally.
+    // (It was already the first call in each branch, so hoisting does not reorder anything.)
+    ((CustomLR2021 *)_radio)->setFrequency(freq);
   #if defined(MC_MOD_FLRC)
     // FLRC has no spreading factor, and its bandwidth is implied by the bitrate (datasheet
     // Table 18-1) -- there is nothing honest to map bw/sf/cr onto, so they are dropped rather
-    // than reinterpreted. Frequency IS meaningful and is applied, so the app can still retune
-    // the channel (including across the 1500 MHz band boundary, which target.cpp handles).
-    ((CustomLR2021 *)_radio)->setFrequency(freq);
+    // than reinterpreted. The app can still retune the channel (including across the 1500 MHz
+    // band boundary, which target.cpp handles).
     MESH_DEBUG_PRINTLN("LR2021/FLRC: setParams freq=%d kHz applied; bw/sf/cr ignored (%d/%u/%u)",
                        (int)(freq * 1000.0f), (int)(bw * 1000.0f), (unsigned)sf, (unsigned)cr);
   #else
-    ((CustomLR2021 *)_radio)->setFrequency(freq);
     ((CustomLR2021 *)_radio)->setSpreadingFactor(sf);
     ((CustomLR2021 *)_radio)->setBandwidth(bw);
     ((CustomLR2021 *)_radio)->setCodingRate(cr);
