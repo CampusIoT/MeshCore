@@ -129,7 +129,7 @@ void BaseChatMesh::sendAckTo(const ContactInfo& dest, const uint8_t* ack_hash, u
       if (a1) a1->_tx_sf = ack_sf;
 #endif
       if (a1) sendDirect(a1, dest.out_path, dest.out_path_len, d);
-      d += 300;
+      d += MULTI_ACK_GAP_MILLIS;
     }
 
     mesh::Packet* a2 = createAck(ack_hash, ack_len);

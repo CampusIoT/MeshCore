@@ -2,6 +2,14 @@
 
 #include <Dispatcher.h>
 
+/* Spacing between a multi-ack and the real ACK that follows it, and the matching window a relay
+ * waits for multipart ACKs. Sender (BaseChatMesh::sendAckTo) and relay (Mesh::routeDirectRecvAcks)
+ * MUST use the same value or the relay's window stops matching the sender's stagger. Tuned for LoRa
+ * airtimes; an FLRC build overrides it via -D because 300 ms exceeds FLRC's whole ACK timeout. */
+#ifndef MULTI_ACK_GAP_MILLIS
+  #define MULTI_ACK_GAP_MILLIS  300
+#endif
+
 namespace mesh {
 
 class GroupChannel {

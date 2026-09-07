@@ -113,7 +113,7 @@
 
 /* ACK/send timeout shape. The additive terms dominate at FLRC airtimes (a 650 kbps packet is ~5 ms,
  * so the stock 500 ms base is ~99% of the estimate) -- overridable so an FLRC build can scale them
- * down without changing LoRa, whose values these remain. See docs/flrc_lr2021.md Task 12 note. */
+ * down without changing LoRa, whose values these remain. See docs/flrc_lr2021.md facts H6 / A9. */
 #ifndef SEND_TIMEOUT_BASE_MILLIS
 #define SEND_TIMEOUT_BASE_MILLIS        500
 #endif
