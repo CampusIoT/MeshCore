@@ -125,6 +125,22 @@ if(MC_MOD_FLRC)
     set(MC_FLRC_CS_MARGIN_DB 10)          # dB above MC_FLRC_RSSI_FLOOR for carrier sense; see A9
   endif()
 
+  # ACK/response pacing, FLRC-scaled. Stock values are tuned for ~1 s LoRa packets; an FLRC packet is
+  # ~5 ms, so the stock additive floors were 94-96% of every ACK timeout. TXT_ACK_DELAY is also a
+  # deliberate stagger against simultaneous ACKs -- raise it again if a dense mesh shows collisions.
+  if(NOT DEFINED MC_FLRC_SEND_TIMEOUT_BASE_MS)
+    set(MC_FLRC_SEND_TIMEOUT_BASE_MS 60)   # must exceed MC_FLRC_TXT_ACK_DELAY_MS + processing
+  endif()
+  if(NOT DEFINED MC_FLRC_PERHOP_EXTRA_MS)
+    set(MC_FLRC_PERHOP_EXTRA_MS 25)
+  endif()
+  if(NOT DEFINED MC_FLRC_TXT_ACK_DELAY_MS)
+    set(MC_FLRC_TXT_ACK_DELAY_MS 20)
+  endif()
+  if(NOT DEFINED MC_FLRC_SERVER_RESPONSE_DELAY_MS)
+    set(MC_FLRC_SERVER_RESPONSE_DELAY_MS 30)
+  endif()
+
   if(MC_BAND_2G4)
     if(NOT DEFINED MC_FLRC_BR)
       set(MC_FLRC_BR 650)                 # kbps; BW 740 kHz; sens -104 dBm; freq tol +/-70 kHz
@@ -179,7 +195,11 @@ if(MC_MOD_FLRC)
     MC_FLRC_SYNCWORD=${MC_FLRC_SYNCWORD}
     MC_FLRC_AIRTIME_FLOOR_MS=${MC_FLRC_AIRTIME_FLOOR_MS}
     MC_FLRC_RSSI_FLOOR=${MC_FLRC_RSSI_FLOOR}
-    MC_FLRC_CS_MARGIN_DB=${MC_FLRC_CS_MARGIN_DB})
+    MC_FLRC_CS_MARGIN_DB=${MC_FLRC_CS_MARGIN_DB}
+    SEND_TIMEOUT_BASE_MILLIS=${MC_FLRC_SEND_TIMEOUT_BASE_MS}
+    DIRECT_SEND_PERHOP_EXTRA_MILLIS=${MC_FLRC_PERHOP_EXTRA_MS}
+    TXT_ACK_DELAY=${MC_FLRC_TXT_ACK_DELAY_MS}
+    SERVER_RESPONSE_DELAY=${MC_FLRC_SERVER_RESPONSE_DELAY_MS})
 elseif(MC_BAND_2G4)
   target_compile_definitions(app PRIVATE MC_BAND_2G4=1
     LORA_FREQ=2450.0f ${_MC_LORA_MACROS})

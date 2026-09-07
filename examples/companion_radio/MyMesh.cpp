@@ -111,10 +111,21 @@
 // Set to 0 to make the boot advert a one-shot.
 #define SELF_ADVERT_PERIOD_MILLIS       (30 * 60 * 1000)
 
+/* ACK/send timeout shape. The additive terms dominate at FLRC airtimes (a 650 kbps packet is ~5 ms,
+ * so the stock 500 ms base is ~99% of the estimate) -- overridable so an FLRC build can scale them
+ * down without changing LoRa, whose values these remain. See docs/flrc_lr2021.md Task 12 note. */
+#ifndef SEND_TIMEOUT_BASE_MILLIS
 #define SEND_TIMEOUT_BASE_MILLIS        500
+#endif
+#ifndef FLOOD_SEND_TIMEOUT_FACTOR
 #define FLOOD_SEND_TIMEOUT_FACTOR       16.0f
+#endif
+#ifndef DIRECT_SEND_PERHOP_FACTOR
 #define DIRECT_SEND_PERHOP_FACTOR       6.0f
+#endif
+#ifndef DIRECT_SEND_PERHOP_EXTRA_MILLIS
 #define DIRECT_SEND_PERHOP_EXTRA_MILLIS 250
+#endif
 #define LAZY_CONTACTS_WRITE_DELAY       5000
 
 #define PUBLIC_GROUP_PSK                "izOH6cXN6mrJ5e26oRXNcg=="
