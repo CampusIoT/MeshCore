@@ -145,8 +145,13 @@ public:
                RADIOLIB_LR2021_IRQ_SYNC_FAIL)) {
       MESH_DEBUG_PRINTLN("LR2021/FLRC: len/crc/sync err (irq=0x%x len=%u), dropping packet",
                          (unsigned)irq, (unsigned)len);
-      standby();   // known-good state; recvRaw restarts RX
-      len = 0;     // suppress the read: this packet must never reach the mesh
+      standby();       // known-good state; recvRaw restarts RX
+      clearRxFifo();   // MUST pair with len = 0 below. Returning 0 makes recvRaw skip readData(),
+                       // and readData() is the ONLY caller of clearRxFifo() -- standby() does not
+                       // touch the FIFO. Without this the dropped bytes stay queued and prepend the
+                       // next good packet, which then fails tryParsePacket at a byte offset.
+                       // Confirmed on hardware: a valid advert arrived 17 bytes into the buffer.
+      len = 0;         // suppress the read: this packet must never reach the mesh
     }
   #else
     if (len == 0 && (irq & RADIOLIB_LR2021_IRQ_LORA_HDR_CRC_ERROR)) {
