@@ -206,8 +206,24 @@ public:
 
   bool isReceiving() {
     uint32_t irq = getIrqFlags();
-    return (irq & RADIOLIB_LR2021_IRQ_PREAMBLE_DETECTED)
-        || (irq & RADIOLIB_LR2021_IRQ_LORA_HEADER_VALID);
+    bool detected = (irq & RADIOLIB_LR2021_IRQ_PREAMBLE_DETECTED)
+                 || (irq & RADIOLIB_LR2021_IRQ_LORA_HEADER_VALID);
+  #if defined(MC_MOD_FLRC)
+    // FLRC measured ~96% false syncs at rssiAvg -110 dBm (spec A9). Those kept these IRQ bits set
+    // almost permanently, so Dispatcher::checkSend deferred every TX until getCADFailMaxDuration()
+    // (4 s) forced it -- two hops of that produced the measured 8440/8544 ms ACK round trips against
+    // a correct 532/780 ms estimate. A detection is only real if there is actually a signal present,
+    // so require the instantaneous RSSI to clear the configured sensitivity floor by a margin.
+    // Real packets in the bench session sat at -37..-47 dBm, ~50 dB above this gate.
+    if (detected) {
+      float inst = -128.0f;
+      if (getRssiInst(&inst) == RADIOLIB_ERR_NONE &&
+          inst < (float)(MC_FLRC_RSSI_FLOOR) + (float)(MC_FLRC_CS_MARGIN_DB)) {
+        return false;   // preamble/sync bit set at the noise floor: not a packet, channel is free
+      }
+    }
+  #endif
+    return detected;
   }
 
   int16_t setRxBoostedGainMode(uint8_t level) {
