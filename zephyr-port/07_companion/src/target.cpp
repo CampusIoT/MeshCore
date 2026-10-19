@@ -70,8 +70,9 @@ static bool radio_bringup(float freq, float bw, uint8_t sf, uint8_t cr)
 			if (st == RADIOLIB_ERR_NONE) {
 				s_lora.setCRC(2);         /* 2-byte CRC (DS 18.2.1 allows 0/2/3/4) */
 				s_lora.variablePacketLengthMode(RADIOLIB_LR2021_MAX_PACKET_LENGTH);
-				/* the datasheet's FLRC sensitivity figures assume rx_boost = 7 */
-				s_lora.setRxBoostedGainMode(LR2021_RX_BOOST_LEVEL);
+				/* the datasheet's FLRC sensitivity figures assume rx_boost = 7 (MC_FLRC_RX_BOOST's
+				 * default); CustomLR2021Wrapper keeps the same level when MyMesh applies prefs */
+				s_lora.setRxBoostedGainMode(MC_FLRC_RX_BOOST);
 			} else {
 				printk("radio: FLRC setSyncWord failed (%d)\n", st);
 				/* fall through: the shared error path below resets and retries */
@@ -191,6 +192,10 @@ void radio_log_rx_stats(void)
 	static bool primed;
 	uint16_t rx = 0, crcErr = 0, lenErr = 0;
 	if (s_lora.getFlrcRxStats(&rx, &crcErr, &lenErr) != RADIOLIB_ERR_NONE) return;
+	/* Every 2 s, unconditionally: timestamped counters plus the raw IRQ word. LEN_ERROR (bit 23) set
+	 * while RX_DONE (bit 18) is clear means a length error latched without waking the host. */
+	FLRC_DIAG("stats rx=%u crc=%u len=%u irq=%08lx", rx, crcErr, lenErr,
+	          (unsigned long)s_lora.getIrqFlags());
 	if (primed && rx == p_rx && crcErr == p_crc && lenErr == p_len) return;
 	p_rx = rx; p_crc = crcErr; p_len = lenErr; primed = true;
 	printk("rx-stats/FLRC: rx=%u crcErr=%u lenErr=%u rssiAvg=%d rssiSync=%d br=%ukbps\n",

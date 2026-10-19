@@ -38,6 +38,7 @@ public:
     // (It was already the first call in each branch, so hoisting does not reorder anything.)
     ((CustomLR2021 *)_radio)->setFrequency(freq);
   #if defined(MC_MOD_FLRC)
+    FLRC_DIAG("cfg freq=%d kHz", (int)(freq * 1000.0f));   // MyMesh::begin applies the SAVED pref
     // FLRC has no spreading factor, and its bandwidth is implied by the bitrate (datasheet
     // Table 18-1) -- there is nothing honest to map bw/sf/cr onto, so they are dropped rather
     // than reinterpreted. The app can still retune the channel (including across the 1500 MHz
@@ -80,7 +81,12 @@ public:
   #if defined(MC_MOD_FLRC)
     // No per-packet modulation switching in FLRC: there is no SF, and MESH_MULTISF cannot be set
     // in an FLRC build (CMake FATAL_ERROR), so nothing ever populates _pkt_sf.
-    return RadioLibWrapper::startSendRaw(bytes, len);
+    bool ok = RadioLibWrapper::startSendRaw(bytes, len);
+    #if defined(MC_FLRC_DIAG)
+    char hex[2 * DIAG_RAW_BYTES + 1];
+    FLRC_DIAG("tx len=%d %s raw=%s", len, ok ? "ok" : "START-FAILED", diagHex(hex, bytes, len));
+    #endif
+    return ok;
   #else
     uint8_t sf = _man_sf ? _man_sf : (_pkt_sf ? _pkt_sf : policyTxSF(bytes, len));
     uint8_t floor_sf = ((CustomLR2021 *)_radio)->primarySF();
@@ -174,8 +180,59 @@ public:
   float getLastSNR() const override { return ((CustomLR2021 *)_radio)->getSNR(); }
 
   void setRxBoostedGainMode(bool en) override {
-    ((CustomLR2021 *)_radio)->setRxBoostedGainMode(en ? LR2021_RX_BOOST_LEVEL : 0);
+  #if defined(MC_MOD_FLRC)
+    // The companion's rx_boosted_gain pref cannot drive an FLRC build: its default-on line is
+    // SX126x-only (MyMesh.cpp), so LR2021 boards saved 0, no app command changes it, and "off" maps to
+    // level 0 -- not even the datasheet's characterized non-boosted HF level (4). MyMesh::begin() was
+    // thereby undoing radio_bringup()'s level. Apply the build's level instead: MC_FLRC_RX_BOOST,
+    // default 7, the condition of every FLRC sensitivity row (DS Table 3-13, "G13 rx_boost=7").
+    (void)en;
+    const uint8_t level = MC_FLRC_RX_BOOST;
+  #else
+    const uint8_t level = en ? LR2021_RX_BOOST_LEVEL : 0;
+  #endif
+    ((CustomLR2021 *)_radio)->setRxBoostedGainMode(level);
+    FLRC_DIAG("cfg rxboost=%u", (unsigned)level);
   }
+
+#if defined(MC_FLRC_DIAG)
+  // ACK-window investigation trace (FLRC_DIAG in CustomLR2021.h). These overrides only exist in a
+  // -DMC_FLRC_DIAG=ON build; each calls the base implementation unchanged and logs the outcome.
+  static constexpr int DIAG_RAW_BYTES = 16;   // enough to match a packet across nodes by content
+  static const char* diagHex(char* out, const uint8_t* b, int len) {
+    static const char digits[] = "0123456789abcdef";
+    int n = len < DIAG_RAW_BYTES ? len : DIAG_RAW_BYTES;
+    for (int i = 0; i < n; i++) { out[2*i] = digits[b[i] >> 4]; out[2*i + 1] = digits[b[i] & 0x0F]; }
+    out[2*n] = 0;
+    return out;
+  }
+
+  // Dispatcher::checkSend's carrier-sense call. The noise-floor sampler calls isReceivingPacket()
+  // directly, so only real CSMA verdicts reach this log.
+  bool isReceiving() override {
+    CustomLR2021* r = (CustomLR2021 *)_radio;
+    r->diag_irq = 0;
+    bool busy = RadioLibWrapper::isReceiving();
+    if (busy) FLRC_DIAG("busy irq=%08lx rssi=%d", (unsigned long)r->diag_irq, (int)r->diag_rssi);
+    return busy;
+  }
+
+  int recvRaw(uint8_t* bytes, int sz) override {
+    int len = RadioLibWrapper::recvRaw(bytes, sz);
+    if (len > 0) {
+      char hex[2 * DIAG_RAW_BYTES + 1];
+      FLRC_DIAG("rx len=%d rssi=%d irq=%08lx raw=%s", len, (int)getLastRSSI(),
+                (unsigned long)((CustomLR2021 *)_radio)->diag_rx_irq, diagHex(hex, bytes, len));
+    }
+    return len;
+  }
+
+  bool isSendComplete() override {
+    bool done = RadioLibWrapper::isSendComplete();
+    if (done) FLRC_DIAG("txdone");
+    return done;
+  }
+#endif
   bool getRxBoostedGainMode() const override {
     return ((CustomLR2021 *)_radio)->getRxBoostLevel() != 0;
   }

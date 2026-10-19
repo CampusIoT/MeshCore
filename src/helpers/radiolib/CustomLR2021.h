@@ -53,6 +53,18 @@
 #else
   #define LR2021_MSF_LOG(...)
 #endif
+// FLRC diagnostic trace (-DMC_FLRC_DIAG=ON; CMake accepts it only with MC_MOD_FLRC). One printk per radio
+// event, prefixed "[uptime_ms] diag" like the BLE frame dump so zephyr-port/07_companion/tools/
+// flrc_ack_triage.py can merge both nodes' RTT logs. Without the flag every hook compiles to nothing.
+#if defined(MC_FLRC_DIAG) && defined(__ZEPHYR__)
+  #include <zephyr/kernel.h>
+  #include <zephyr/sys/printk.h>
+  #define FLRC_DIAG(fmt, ...) printk("[%8lld] diag " fmt "\n", (long long)k_uptime_get(), ##__VA_ARGS__)
+  #define FLRC_DIAG_CSMA(irq, rssi) do { diag_irq = (irq); diag_rssi = (rssi); } while (0)
+#else
+  #define FLRC_DIAG(...)
+  #define FLRC_DIAG_CSMA(irq, rssi)
+#endif
 
 class CustomLR2021 : public LR2021 {
   uint8_t _rx_boost_level = 0;
@@ -73,6 +85,26 @@ class CustomLR2021 : public LR2021 {
 
 public:
   CustomLR2021(Module *mod) : LR2021(mod) { }
+
+#if defined(MC_FLRC_DIAG)
+  // Inputs of the last busy verdict from isReceiving(), read by CustomLR2021Wrapper's CSMA trace.
+  // A diag_rssi of 0 dBm most likely means GetRssiInst failed: RadioLib still decodes its zeroed
+  // buffer (LR2021_cmds_radio.cpp:19-27), and isReceiving() counts a failed read as busy.
+  uint32_t diag_irq = 0;
+  float    diag_rssi = 0.0f;
+  // IRQ status getPacketLength() saw for the packet being serviced; a LEN_ERROR in it on an accepted
+  // packet marks one the pre-2026-10-13 code would have dropped.
+  uint32_t diag_rx_irq = 0;
+
+  // Every TX-power request (bring-up, MyMesh::begin's saved pref, app changes) with RadioLib's result:
+  // a nonzero rc means it was rejected and the previous power stays in force.
+  using LR2021::setOutputPower;
+  int16_t setOutputPower(int8_t power) override {
+    int16_t rc = LR2021::setOutputPower(power);
+    FLRC_DIAG("cfg txpower=%d dBm rc=%d", (int)power, (int)rc);
+    return rc;
+  }
+#endif
 
   // route the host IRQ to the DIO the board actually wires (std_init does this
   // too; callers that do their own begin() sequence use this directly)
@@ -132,19 +164,26 @@ public:
     size_t len = LR2021::getPacketLength(update);
     uint32_t irq = getIrqFlags();
   #if defined(MC_MOD_FLRC)
-    // FLRC has no LoRa header, so LORA_HDR_CRC_ERROR never fires. The equivalent bad-packet exits are
-    // a length error (payloadLen smaller than the incoming packet -- see startReceive), a CRC failure,
-    // or a sync-word match that then failed.
+    // FLRC has no LoRa header, so LORA_HDR_CRC_ERROR never fires. The host only gets here on RX_DONE,
+    // and the one error that belongs to the packet being serviced is a CRC failure. LEN_ERROR must NOT
+    // drop it: in FLRC a length error "outputs a LenError IRQ, but remains in Rx mode" (DS Rev 2.1
+    // p.210; contrast FSK, where it comes "together with an RxDone IRQ", p.171), so it never wakes the
+    // host -- it stays latched in the IRQ status until the next re-arm, and any LEN_ERROR seen here was
+    // left by an earlier noise sync. Dropping on it discarded valid packets: in the 2026-10-13 bench
+    // capture, 6 of 12 message attempts arrived with a good CRC at -30..-54 dBm, the exact length the
+    // peer sent, and a stale LEN_ERROR (irq 0x00840070), and were thrown away; the bit was latched
+    // without RX_DONE in ~45% of 2-s IRQ samples. SYNC_FAIL is FSK-only (Table 5-17) and never appeared.
     //
-    // Zeroing len is load-bearing, not defensive: recvRaw() only skips readData() when len == 0, and
-    // LR2021::readData() screens ONLY for CRC_ERROR -- it never inspects LEN_ERROR or SYNC_FAIL. So on
-    // either of those two a nonzero len would make readData() return ERR_NONE and the mesh would parse
-    // RX-FIFO garbage as a real packet. standby() resets the chip's mode, not the data path. (The LoRa
-    // branch below needs no such assignment because it only fires when len is already 0.)
-    if (irq & (RADIOLIB_LR2021_IRQ_LEN_ERROR | RADIOLIB_LR2021_IRQ_CRC_ERROR |
-               RADIOLIB_LR2021_IRQ_SYNC_FAIL)) {
-      MESH_DEBUG_PRINTLN("LR2021/FLRC: len/crc/sync err (irq=0x%x len=%u), dropping packet",
+    // The drop below therefore fires on CRC_ERROR only. readData() would reject a CRC failure too, but
+    // returning 0 here keeps the FIFO drain in one place (see clearRxFifo). (The LoRa branch below needs
+    // no len assignment because it only fires when len is already 0.)
+  #if defined(MC_FLRC_DIAG)
+    diag_rx_irq = irq;   // logged with the accepted packet by CustomLR2021Wrapper::recvRaw
+  #endif
+    if (irq & RADIOLIB_LR2021_IRQ_CRC_ERROR) {
+      MESH_DEBUG_PRINTLN("LR2021/FLRC: crc err (irq=0x%x len=%u), dropping packet",
                          (unsigned)irq, (unsigned)len);
+      FLRC_DIAG("drop len=%u irq=%08lx rssi=%d", (unsigned)len, (unsigned long)irq, (int)getRSSI());
       standby();       // known-good state; recvRaw restarts RX
       clearRxFifo();   // MUST pair with len = 0 below. Returning 0 makes recvRaw skip readData(),
                        // and readData() is the ONLY caller of clearRxFifo() -- standby() does not
@@ -221,6 +260,7 @@ public:
           inst < (float)(MC_FLRC_RSSI_FLOOR) + (float)(MC_FLRC_CS_MARGIN_DB)) {
         return false;   // preamble/sync bit set at the noise floor: not a packet, channel is free
       }
+      FLRC_DIAG_CSMA(irq, inst);   // reached only on a busy verdict
     }
   #endif
     return detected;

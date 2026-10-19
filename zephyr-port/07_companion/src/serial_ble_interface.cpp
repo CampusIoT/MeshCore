@@ -249,7 +249,14 @@ void SerialBLEInterface::shiftSend()
 size_t SerialBLEInterface::writeFrame(const uint8_t src[], size_t len)
 {
 	if (len == 0 || len > MAX_FRAME_SIZE) return 0;
-	if (!isConnected() || _send_len >= QSZ) return 0;
+	if (!isConnected() || _send_len >= QSZ) {
+#ifdef MC_FLRC_DIAG
+		/* a push lost here never reaches the app or the NODE->APP dump below */
+		printk("[%8lld] diag ble-drop code=%u q=%u conn=%d\n", (long long)k_uptime_get(),
+		       src[0], _send_len, (int)isConnected());
+#endif
+		return 0;
+	}
 	_send[_send_len].len = len;
 	memcpy(_send[_send_len].buf, src, len);
 	_send_len++;

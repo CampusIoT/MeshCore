@@ -124,6 +124,12 @@ if(MC_MOD_FLRC)
   if(NOT DEFINED MC_FLRC_CS_MARGIN_DB)
     set(MC_FLRC_CS_MARGIN_DB 10)          # dB above MC_FLRC_RSSI_FLOOR for carrier sense; see A9
   endif()
+  if(NOT DEFINED MC_FLRC_RX_BOOST)
+    set(MC_FLRC_RX_BOOST 7)               # LR2021 rx_boost 0..7, applied regardless of the saved pref;
+  endif()                                 # 7 = DS FLRC sensitivity condition (+0.4 mA RX on HF)
+  if(MC_FLRC_RX_BOOST LESS 0 OR MC_FLRC_RX_BOOST GREATER 7)
+    message(FATAL_ERROR "MC_FLRC_RX_BOOST (${MC_FLRC_RX_BOOST}) must be 0..7 (LR2021 rx_boost field).")
+  endif()
 
   # ACK/response pacing, FLRC-scaled. Stock values are tuned for ~1 s LoRa packets; an FLRC packet is
   # ~5 ms, so the stock additive floors were 94-96% of every ACK timeout. TXT_ACK_DELAY is also a
@@ -199,11 +205,19 @@ if(MC_MOD_FLRC)
     MC_FLRC_AIRTIME_FLOOR_MS=${MC_FLRC_AIRTIME_FLOOR_MS}
     MC_FLRC_RSSI_FLOOR=${MC_FLRC_RSSI_FLOOR}
     MC_FLRC_CS_MARGIN_DB=${MC_FLRC_CS_MARGIN_DB}
+    MC_FLRC_RX_BOOST=${MC_FLRC_RX_BOOST}
     SEND_TIMEOUT_BASE_MILLIS=${MC_FLRC_SEND_TIMEOUT_BASE_MS}
     DIRECT_SEND_PERHOP_EXTRA_MILLIS=${MC_FLRC_PERHOP_EXTRA_MS}
     TXT_ACK_DELAY=${MC_FLRC_TXT_ACK_DELAY_MS}
     SERVER_RESPONSE_DELAY=${MC_FLRC_SERVER_RESPONSE_DELAY_MS}
     MULTI_ACK_GAP_MILLIS=${MC_FLRC_MULTI_ACK_GAP_MS})
+
+  # ACK-window investigation trace: RTT "diag" lines read by tools/flrc_ack_triage.py. Off by
+  # default, and every hook sits behind #if MC_FLRC_DIAG, so a build without it is unchanged.
+  if(MC_FLRC_DIAG)
+    target_compile_definitions(app PRIVATE MC_FLRC_DIAG=1)
+    message(STATUS "MeshCore: FLRC diagnostic trace ON (RTT 'diag' lines)")
+  endif()
 elseif(MC_BAND_2G4)
   target_compile_definitions(app PRIVATE MC_BAND_2G4=1
     LORA_FREQ=2450.0f ${_MC_LORA_MACROS})
@@ -211,6 +225,9 @@ elseif(MC_BAND_2G4)
 else()
   target_compile_definitions(app PRIVATE
     LORA_FREQ=869.618f ${_MC_LORA_MACROS})
+endif()
+if(MC_FLRC_DIAG AND NOT MC_MOD_FLRC)
+  message(FATAL_ERROR "MC_FLRC_DIAG traces the FLRC radio path; it needs -DMC_MOD_FLRC=ON.")
 endif()
 
 # Multi-SF receive: LR2021 side detectors above the floor SF decode packets across an SF window
