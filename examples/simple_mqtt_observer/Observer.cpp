@@ -728,6 +728,23 @@ bool Observer::connectMQTT() {
 
 #endif
 
+#if defined(OBSERVER_FWUPDATE) && OBSERVER_FWUPDATE
+    // Firmware update topics, only on a private broker with credentials: on a
+    // public or anonymous one the firmware update surface does not exist at all.
+    if (fwuBrokerAllowed(config.mqttServer, config.username)) {
+      static const char *const fwu_in[] = {"begin", "chunk", "commit", "apply", "abort"};
+      char fwu_topic[128];
+      for (size_t i = 0; i < sizeof(fwu_in) / sizeof(fwu_in[0]); i++) {
+        snprintf(fwu_topic, sizeof(fwu_topic), "%s/%08lx/fwupdate/%s", config.topic, (unsigned long)observer_id,
+                 fwu_in[i]);
+        mqttClient.subscribe(fwu_topic);
+      }
+      Serial.println("[INFO] FWUPDATE: listening on <topic>/<id>/fwupdate/{begin,chunk,commit,apply,abort}");
+    } else {
+      Serial.println("[INFO] FWUPDATE: disabled on a public or anonymous broker");
+    }
+#endif
+
   } else {
     // Report each distinct failure once. A broker that refuses us keeps
     // returning the same state, and repeating the line every retry buries the
@@ -743,7 +760,45 @@ bool Observer::connectMQTT() {
   return isConnected();
 }
 
+#if defined(OBSERVER_FWUPDATE) && OBSERVER_FWUPDATE
+bool Observer::handleFwUpdateMessage(const char *topic, const uint8_t *payload, unsigned int length) {
+  uint32_t observer_id;
+  memcpy(&observer_id, self_id.pub_key, sizeof(observer_id));
+  char prefix[128];
+  int plen = snprintf(prefix, sizeof(prefix), "%s/%08lx/fwupdate/", config.topic, (unsigned long)observer_id);
+  if (plen <= 0 || strncmp(topic, prefix, plen) != 0) return false;
+
+  // Checked again here, not only at subscribe time: `mqttset` may have changed
+  // the broker since.
+  if (!fwuBrokerAllowed(config.mqttServer, config.username)) return true;
+
+  // The reply is built before publishing: topic and payload live in
+  // PubSubClient's buffer, which publish() reuses.
+  char reply[160];
+  FwUpdate::Action action = fwupdate.handle(topic + plen, payload, length, getRNG(), reply, sizeof(reply));
+  if (action == FwUpdate::FWU_IGNORED) return true;
+
+  char status_topic[128];
+  snprintf(status_topic, sizeof(status_topic), "%s/%08lx/fwupdate/status", config.topic, (unsigned long)observer_id);
+  mqttClient.publish(status_topic, reply);
+
+  if (action == FwUpdate::FWU_REPLY_THEN_APPLY) {
+    Serial.println("FWUPDATE: rewriting the application, the node reboots into the new firmware");
+    Serial.flush();
+    mqttClient.disconnect();
+    delay(200);
+    fwupdate.apply();
+  }
+  return true;
+}
+#endif
+
 void Observer::handleMQTTMessage(char *topic, byte *payload, unsigned int length) {
+
+#if defined(OBSERVER_FWUPDATE) && OBSERVER_FWUPDATE
+  // Before the log line below: a transfer is a few hundred messages.
+  if (handleFwUpdateMessage(topic, payload, length)) return;
+#endif
 
   // TODO use default logger
   Serial.print("[INFO] MQTT: message received on ");

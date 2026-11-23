@@ -11,6 +11,8 @@
 #include <Utils.h>
 #include <stdlib.h>
 
+#include "FwUpdate.h"
+
 // Depth of the deferred publish ring (see Sample below), shared by received and
 // transmitted packets. Each slot costs sizeof(Sample) (~276 B). 8 slots covers roughly 10-15 s of broker outage at
 // SF8/BW62.5 max-packet rates; beyond that the oldest samples are dropped, which
@@ -153,6 +155,14 @@ class Observer : public MyMesh {
   static Observer *instance;
 
   struct MQTTConfig config;
+
+#if defined(OBSERVER_FWUPDATE) && OBSERVER_FWUPDATE
+  FwUpdate fwupdate;
+
+  // Routes <topic>/<id>/fwupdate/<name> to `fwupdate` and publishes its status reply.
+  // Returns true when the topic was a fwupdate one, handled or deliberately ignored.
+  bool handleFwUpdateMessage(const char *topic, const uint8_t *payload, unsigned int length);
+#endif
 
 public:
   void logRxRaw(float snr, float rssi, const uint8_t raw[], int len);
