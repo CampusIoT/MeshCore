@@ -125,11 +125,29 @@ bool RadioLibWrapper::isInRecvMode() const {
   return (state & ~STATE_INT_READY) == STATE_RX;
 }
 
+// With REPORT_RX_HEADER_ERRORS the driver also raises the RX interrupt on a LoRa
+// header error (CustomSX1262::startReceive). An interrupt without RX_DONE is then
+// that error: the header failed its CRC, so there is neither a length nor a
+// payload to read. Tested on RX_DONE rather than on the header-error flag, which
+// isReceiving() may already have cleared. The sender is still on air, so the
+// channel RSSI read now is its signal.
+bool RadioLibWrapper::checkHeaderError() {
+#ifdef REPORT_RX_HEADER_ERRORS
+  if (_radio->checkIrq(RADIOLIB_IRQ_RX_DONE) == 0) {
+    _header_error = true;
+    _header_error_rssi = getCurrentRSSI();
+    return true;
+  }
+#endif
+  return false;
+}
+
 int RadioLibWrapper::recvRaw(uint8_t* bytes, int sz) {
   int len = 0;
   _bad_crc_len = 0;
+  _header_error = false;
   if (state & STATE_INT_READY) {
-    len = _radio->getPacketLength();
+    len = checkHeaderError() ? 0 : _radio->getPacketLength();
     if (len > 0) {
       if (len > sz) { len = sz; }
       int err = _radio->readData(bytes, len);

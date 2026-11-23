@@ -38,6 +38,13 @@ public:
   virtual int getLastBadCrcLen() const { return 0; }
 
   /**
+   * \returns  true if the last recvRaw() returned 0 because a LoRa header failed its CRC. Only drivers built
+   *           to raise it report this (REPORT_RX_HEADER_ERRORS). There is no length nor payload; the sender
+   *           is still on air, so 'channel_rssi' gets the channel RSSI read at that moment.
+  */
+  virtual bool getLastHeaderError(float* channel_rssi) const { return false; }
+
+  /**
    * \returns  estimated transmit air-time needed for packet of 'len_bytes', in milliseconds.
   */
   virtual uint32_t getEstAirtimeFor(int len_bytes) = 0;
@@ -164,6 +171,7 @@ protected:
 
   virtual void logRxRaw(float snr, float rssi, const uint8_t raw[], int len) { }   // custom hook
   virtual void logRxBadCrc(float snr, float rssi, const uint8_t raw[], int len) { }   // frame dropped on a bad payload CRC
+  virtual void logRxHeaderError(float channel_rssi) { }   // LoRa header failed its CRC, nothing to read
 
   virtual void logRx(Packet* packet, int len, float score) { }   // hooks for custom logging
   virtual void logTx(Packet* packet, int len) { }
