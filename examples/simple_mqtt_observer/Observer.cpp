@@ -375,7 +375,14 @@ No decoding is done with this observer, it's up to the client of the broker to d
 */
 void Observer::logRxRaw(float snr, float rssi, const uint8_t raw[], int len) {
   MyMesh::logRxRaw(snr, rssi, raw, len);
+  queueRx(snr, rssi, raw, len, false);
+}
 
+void Observer::logRxBadCrc(float snr, float rssi, const uint8_t raw[], int len) {
+  queueRx(snr, rssi, raw, len, true);
+}
+
+void Observer::queueRx(float snr, float rssi, const uint8_t raw[], int len, bool bad_crc) {
   if (len <= 0 || len > (int)MAX_TRANS_UNIT) {
     return; // defensive: never index the ring with an out-of-range length
   }
@@ -385,6 +392,7 @@ void Observer::logRxRaw(float snr, float rssi, const uint8_t raw[], int len) {
   Sample &s = pushSample();
   wallClock(s.timestamp, s.ms); // Unix epoch, not uptime
   s.tx = false;
+  s.bad_crc = bad_crc;
   s.rssi = rssi;
   s.snr = snr;
   s.len = (uint16_t)len;
@@ -402,6 +410,7 @@ void Observer::logTx(mesh::Packet *pkt, int len) {
   Sample &s = pushSample();
   wallClock(s.timestamp, s.ms);
   s.tx = true;
+  s.bad_crc = false;
   s.rssi = 0;
   s.snr = 0;
   s.len = pkt->writeTo(s.raw);
@@ -477,7 +486,9 @@ size_t Observer::formatSample(const Sample &s, char *out, size_t out_size) {
   }
 
   // `direction` as other MeshCore observers publish it. An emission has no
-  // RSSI or SNR, so a tx sample leaves both out rather than send zeros.
+  // RSSI or SNR, so a tx sample leaves both out rather than send zeros. A frame
+  // whose payload CRC failed goes out as "direction":"badrx": its length and
+  // signal are real, at least one of its bytes is not.
   int n;
   if (s.tx) {
     n = snprintf(out, out_size,
@@ -487,8 +498,9 @@ size_t Observer::formatSample(const Sample &s, char *out, size_t out_size) {
   } else {
     n = snprintf(out, out_size,
                  "{\"timestamp\":%s,\"gateway\":\"%s\",\"pub_key\":\"%s\","
-                 "\"rssi\":%.1f,\"snr\":%.2f,\"length\":%u,\"data\":\"%s\",\"direction\":\"rx\"}",
-                 ts, name_escaped, pub_key_string, (double)s.rssi, (double)s.snr, (unsigned)s.len, hexStr);
+                 "\"rssi\":%.1f,\"snr\":%.2f,\"length\":%u,\"data\":\"%s\",\"direction\":\"%s\"}",
+                 ts, name_escaped, pub_key_string, (double)s.rssi, (double)s.snr, (unsigned)s.len, hexStr,
+                 s.bad_crc ? "badrx" : "rx");
   }
 
   if (n < 0) return 0;

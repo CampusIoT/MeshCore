@@ -523,7 +523,7 @@
             <tr><th>Topic</th><th>Contenu</th></tr>
           </thead>
           <tbody>
-            <tr><td class="c">&lt;racine&gt;/&lt;id&gt;/raw</td><td class="d">Un JSON par paquet reçu ou émis : horodatage, RSSI, SNR, longueur, trame brute en hex, et <code>direction</code> (<code>rx</code> ou <code>tx</code>). Y compris les trames non-MeshCore. Une émission n'a ni RSSI ni SNR. L'horodatage est en secondes Unix, avec trois décimales (millisecondes) quand l'horloge a été calée sur NTP dans les dernières 24 h, entier sinon.</td></tr>
+            <tr><td class="c">&lt;racine&gt;/&lt;id&gt;/raw</td><td class="d">Un JSON par paquet reçu ou émis : horodatage, RSSI, SNR, longueur, trame brute en hex, et <code>direction</code> (<code>rx</code>, <code>tx</code> ou <code>badrx</code>). Y compris les trames non-MeshCore. <code>badrx</code> marque une trame reçue avec un CRC faux : longueur, RSSI et SNR réels, octets corrompus. Une émission n'a ni RSSI ni SNR. L'horodatage est en secondes Unix, avec trois décimales (millisecondes) quand l'horloge a été calée sur NTP dans les dernières 24 h, entier sinon.</td></tr>
             <tr><td class="c">&lt;racine&gt;/&lt;id&gt;/interruption</td><td class="d">Statut en ligne / hors ligne, retenu. Sert aussi de testament (LWT).</td></tr>
             <tr><td class="c">&lt;racine&gt;/&lt;id&gt;/commands</td><td class="d">Entrée de la console distante.</td></tr>
             <tr><td class="c">&lt;racine&gt;/&lt;id&gt;/ack</td><td class="d">Réponses aux commandes reçues ci-dessus.</td></tr>

@@ -23,13 +23,13 @@
 //   fixed header (<=5) + 2-byte topic length + topic (<=128) + payload.
 // Payload worst case is a 255-byte packet: 510 hex chars, plus the 32-char pub
 // key, a 31-char node name, timestamp (with milliseconds)/rssi/snr/length/
-// direction and JSON punctuation - about 735 B. The W5100S socket TX buffer is 2048 B (SSIZE), so waiting for
+// direction and JSON punctuation - about 740 B. The W5100S socket TX buffer is 2048 B (SSIZE), so waiting for
 // this much free space is satisfiable rather than a deadlock.
 #ifndef OBSERVER_MAX_WIRE_LEN
 #define OBSERVER_MAX_WIRE_LEN 1024
 #endif
 
-// Max serialised JSON payload, from the same derivation as above (~735 B worst
+// Max serialised JSON payload, from the same derivation as above (~740 B worst
 // case). snprintf() truncates rather than overruns if that estimate is ever off.
 #ifndef OBSERVER_JSON_MAX
 #define OBSERVER_JSON_MAX 800
@@ -114,19 +114,20 @@ class Observer : public MyMesh {
   uint32_t n_queue_drops;
 
   // --- Deferred publish queue -------------------------------------------------
-  // logRxRaw() is called from Dispatcher::checkRecv(), logTx() from
-  // Dispatcher::loop() when a send completes. Publishing from either is unsafe: EthernetClass::socketSend() spins with NO timeout, first waiting for
+  // logRxRaw() and logRxBadCrc() are called from Dispatcher::checkRecv(), logTx()
+  // from Dispatcher::loop() when a send completes. Publishing from any is unsafe: EthernetClass::socketSend() spins with NO timeout, first waiting for
   // W5100S TX-buffer space and then for SEND_OK. A hung broker or a stalled TCP
   // connection therefore freezes the whole mesh node - no packet reception, no
   // TX servicing, no watchdog petting - until TCP tears the socket down, which
   // is seconds under RTO backoff. yield() does not run the MeshCore loop.
   //
-  // So both hooks only copy the sample into this fixed ring, and loop() does
+  // So the hooks only copy the sample into this fixed ring, and loop() does
   // the blocking work. Statically sized: no allocation on the radio path.
   struct Sample {
     uint32_t timestamp;
     int16_t ms; // milliseconds past `timestamp`, -1 when there is no NTP anchor
-    bool tx;    // transmitted by this node: rssi and snr are meaningless
+    bool tx;      // transmitted by this node: rssi and snr are meaningless
+    bool bad_crc; // received with a failed payload CRC: raw holds corrupt bytes
     float rssi;
     float snr;
     uint16_t len;
@@ -149,6 +150,7 @@ class Observer : public MyMesh {
 public:
   void logRxRaw(float snr, float rssi, const uint8_t raw[], int len);
   // logRx can be used for MeshCore's packets with a valid header but by default, listens to any packet.
+  void logRxBadCrc(float snr, float rssi, const uint8_t raw[], int len);
   void logTx(mesh::Packet *pkt, int len);
 
   void begin(FILESYSTEM *fs);
@@ -209,6 +211,9 @@ private:
 
   /* Claim the ring slot for a new sample, dropping the oldest one when the ring is full. */
   Sample &pushSample();
+
+  /* Queue a received frame, good or with a failed payload CRC. */
+  void queueRx(float snr, float rssi, const uint8_t raw[], int len, bool bad_crc);
 
   /* Serialise and publish at most one queued sample. Called from loop(), where blocking on the
    * socket is acceptable. Returns true if a sample was dequeued (whether or not it published). */
