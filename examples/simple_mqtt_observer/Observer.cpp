@@ -380,9 +380,36 @@ void Observer::logRxRaw(float snr, float rssi, const uint8_t raw[], int len) {
     return; // defensive: never index the ring with an out-of-range length
   }
 
-  // Capture only - no JSON, no SPI, no TCP. See the RxSample comment in
+  // Capture only - no JSON, no SPI, no TCP. See the Sample comment in
   // Observer.h for why publishing from this call site can freeze the node.
+  Sample &s = pushSample();
+  wallClock(s.timestamp, s.ms); // Unix epoch, not uptime
+  s.tx = false;
+  s.rssi = rssi;
+  s.snr = snr;
+  s.len = (uint16_t)len;
+  memcpy(s.raw, raw, len);
+}
+
+void Observer::logTx(mesh::Packet *pkt, int len) {
+  // Queued before the base hook, which may append to the packet log file: the
+  // stamp marks the end of the emission, as an RX sample marks the end of the
+  // reception. Same ring, same rule as logRxRaw(): never publish from here.
   //
+  // The wire bytes are re-encoded with writeTo(), as the Dispatcher encoded them
+  // for the radio. `len` is not used: it leaves out the transport codes of a
+  // scoped packet.
+  Sample &s = pushSample();
+  wallClock(s.timestamp, s.ms);
+  s.tx = true;
+  s.rssi = 0;
+  s.snr = 0;
+  s.len = pkt->writeTo(s.raw);
+
+  MyMesh::logTx(pkt, len);
+}
+
+Observer::Sample &Observer::pushSample() {
   // Queued regardless of connection state, so a short broker outage is covered
   // by the ring rather than losing every packet during it.
   if (_q_count == OBSERVER_QUEUE_LEN) {
@@ -392,15 +419,10 @@ void Observer::logRxRaw(float snr, float rssi, const uint8_t raw[], int len) {
     n_queue_drops++;
   }
 
-  RxSample &s = _queue[_q_head];
-  wallClock(s.timestamp, s.ms); // Unix epoch, not uptime
-  s.rssi = rssi;
-  s.snr = snr;
-  s.len = (uint16_t)len;
-  memcpy(s.raw, raw, len);
-
+  Sample &s = _queue[_q_head];
   _q_head = (_q_head + 1) % OBSERVER_QUEUE_LEN;
   _q_count++;
+  return s;
 }
 
 // Escape a string for embedding in a JSON string literal: the two characters
@@ -430,7 +452,7 @@ static size_t jsonEscape(const char *src, char *dst, size_t dst_size) {
   return o;
 }
 
-size_t Observer::formatSample(const RxSample &s, char *out, size_t out_size) {
+size_t Observer::formatSample(const Sample &s, char *out, size_t out_size) {
   char pub_key_string[33];
   mesh::Utils::toHex(pub_key_string, self_id.pub_key, 16);
   // Full 16-byte public key of the observer node.
@@ -454,10 +476,20 @@ size_t Observer::formatSample(const RxSample &s, char *out, size_t out_size) {
     snprintf(ts, sizeof(ts), "%lu", (unsigned long)s.timestamp);
   }
 
-  int n = snprintf(out, out_size,
-                   "{\"timestamp\":%s,\"gateway\":\"%s\",\"pub_key\":\"%s\","
-                   "\"rssi\":%.1f,\"snr\":%.2f,\"length\":%u,\"data\":\"%s\"}",
-                   ts, name_escaped, pub_key_string, (double)s.rssi, (double)s.snr, (unsigned)s.len, hexStr);
+  // `direction` as other MeshCore observers publish it. An emission has no
+  // RSSI or SNR, so a tx sample leaves both out rather than send zeros.
+  int n;
+  if (s.tx) {
+    n = snprintf(out, out_size,
+                 "{\"timestamp\":%s,\"gateway\":\"%s\",\"pub_key\":\"%s\","
+                 "\"length\":%u,\"data\":\"%s\",\"direction\":\"tx\"}",
+                 ts, name_escaped, pub_key_string, (unsigned)s.len, hexStr);
+  } else {
+    n = snprintf(out, out_size,
+                 "{\"timestamp\":%s,\"gateway\":\"%s\",\"pub_key\":\"%s\","
+                 "\"rssi\":%.1f,\"snr\":%.2f,\"length\":%u,\"data\":\"%s\",\"direction\":\"rx\"}",
+                 ts, name_escaped, pub_key_string, (double)s.rssi, (double)s.snr, (unsigned)s.len, hexStr);
+  }
 
   if (n < 0) return 0;
   return (size_t)n >= out_size ? out_size - 1 : (size_t)n; // snprintf truncates, never overruns
@@ -483,7 +515,7 @@ bool Observer::publishNext() {
     return false; // no room, or socket not writable: retry next pass
   }
 
-  const RxSample &s = _queue[_q_tail];
+  const Sample &s = _queue[_q_tail];
 
   uint8_t *pub_key = self_id.pub_key;
   uint32_t observer_id;
