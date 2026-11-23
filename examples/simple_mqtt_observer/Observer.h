@@ -11,8 +11,8 @@
 #include <Utils.h>
 #include <stdlib.h>
 
-// Depth of the deferred publish ring (see RxSample below). Each slot costs
-// sizeof(RxSample) (~268 B). 8 slots covers roughly 10-15 s of broker outage at
+// Depth of the deferred publish ring (see Sample below), shared by received and
+// transmitted packets. Each slot costs sizeof(Sample) (~276 B). 8 slots covers roughly 10-15 s of broker outage at
 // SF8/BW62.5 max-packet rates; beyond that the oldest samples are dropped, which
 // is the right trade for an observer - fresh data matters more than a backlog.
 #ifndef OBSERVER_QUEUE_LEN
@@ -22,14 +22,14 @@
 // Worst-case bytes PubSubClient hands the socket in one write():
 //   fixed header (<=5) + 2-byte topic length + topic (<=128) + payload.
 // Payload worst case is a 255-byte packet: 510 hex chars, plus the 32-char pub
-// key, a 31-char node name, timestamp (with milliseconds)/rssi/snr/length and
-// JSON punctuation - about 715 B. The W5100S socket TX buffer is 2048 B (SSIZE), so waiting for
+// key, a 31-char node name, timestamp (with milliseconds)/rssi/snr/length/
+// direction and JSON punctuation - about 735 B. The W5100S socket TX buffer is 2048 B (SSIZE), so waiting for
 // this much free space is satisfiable rather than a deadlock.
 #ifndef OBSERVER_MAX_WIRE_LEN
 #define OBSERVER_MAX_WIRE_LEN 1024
 #endif
 
-// Max serialised JSON payload, from the same derivation as above (~715 B worst
+// Max serialised JSON payload, from the same derivation as above (~735 B worst
 // case). snprintf() truncates rather than overruns if that estimate is ever off.
 #ifndef OBSERVER_JSON_MAX
 #define OBSERVER_JSON_MAX 800
@@ -114,25 +114,26 @@ class Observer : public MyMesh {
   uint32_t n_queue_drops;
 
   // --- Deferred publish queue -------------------------------------------------
-  // logRxRaw() is called from Dispatcher::checkRecv(). Publishing from there is
-  // unsafe: EthernetClass::socketSend() spins with NO timeout, first waiting for
+  // logRxRaw() is called from Dispatcher::checkRecv(), logTx() from
+  // Dispatcher::loop() when a send completes. Publishing from either is unsafe: EthernetClass::socketSend() spins with NO timeout, first waiting for
   // W5100S TX-buffer space and then for SEND_OK. A hung broker or a stalled TCP
   // connection therefore freezes the whole mesh node - no packet reception, no
   // TX servicing, no watchdog petting - until TCP tears the socket down, which
   // is seconds under RTO backoff. yield() does not run the MeshCore loop.
   //
-  // So logRxRaw() only copies the sample into this fixed ring, and loop() does
-  // the blocking work. Statically sized: no allocation on the receive path.
-  struct RxSample {
+  // So both hooks only copy the sample into this fixed ring, and loop() does
+  // the blocking work. Statically sized: no allocation on the radio path.
+  struct Sample {
     uint32_t timestamp;
     int16_t ms; // milliseconds past `timestamp`, -1 when there is no NTP anchor
+    bool tx;    // transmitted by this node: rssi and snr are meaningless
     float rssi;
     float snr;
     uint16_t len;
     uint8_t raw[MAX_TRANS_UNIT];
   };
 
-  RxSample _queue[OBSERVER_QUEUE_LEN];
+  Sample _queue[OBSERVER_QUEUE_LEN];
   uint8_t _q_head, _q_tail, _q_count;
 
   // Scratch buffer for the serialised payload. Single-threaded, reused per
@@ -148,6 +149,7 @@ class Observer : public MyMesh {
 public:
   void logRxRaw(float snr, float rssi, const uint8_t raw[], int len);
   // logRx can be used for MeshCore's packets with a valid header but by default, listens to any packet.
+  void logTx(mesh::Packet *pkt, int len);
 
   void begin(FILESYSTEM *fs);
 
@@ -203,7 +205,10 @@ private:
   /* Serialise one queued sample as JSON into `out`. Built with snprintf rather than a JSON
    * document: the payload is a fixed flat shape, so a DOM buys nothing and costs the heap.
    * Returns bytes written, excluding the NUL. */
-  size_t formatSample(const RxSample &s, char *out, size_t out_size);
+  size_t formatSample(const Sample &s, char *out, size_t out_size);
+
+  /* Claim the ring slot for a new sample, dropping the oldest one when the ring is full. */
+  Sample &pushSample();
 
   /* Serialise and publish at most one queued sample. Called from loop(), where blocking on the
    * socket is acceptable. Returns true if a sample was dequeued (whether or not it published). */
