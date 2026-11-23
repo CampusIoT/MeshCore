@@ -130,6 +130,32 @@ static void stripTrailingSlashes(char *s) {
 #define NTP_PACKET_SIZE 48
 #define NTP_UNIX_OFFSET 2208988800UL
 
+// A reply is believed only inside this window. The floor rejects a server
+// answering with an unset clock; the ceiling rejects a far-future answer that
+// would otherwise be stamped on every published packet.
+#ifndef NTP_MIN_EPOCH
+#define NTP_MIN_EPOCH 1767225600UL // 2026-01-01T00:00:00Z
+#endif
+#ifndef NTP_MAX_EPOCH
+#define NTP_MAX_EPOCH 2082758400UL // 2036-01-01T00:00:00Z, before the 32-bit NTP era rolls over
+#endif
+
+// The clock is stepped forward whenever it is behind, but back only when it runs
+// ahead by more than this. A step back re-issues timestamps the node has already
+// used, so it is kept for a real fault (a node once ran 28 h ahead), not for
+// ordinary drift.
+#ifndef NTP_STEP_BACK_MIN_S
+#define NTP_STEP_BACK_MIN_S 120
+#endif
+
+static bool ntpShouldStep(int32_t offset) {
+  return offset > 0 || offset < -(int32_t)NTP_STEP_BACK_MIN_S;
+}
+
+static uint32_t readBE32(const uint8_t *p) {
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
 #ifndef MAX_RETRIES
 #define MAX_RETRIES 5
 #endif
@@ -155,6 +181,7 @@ Observer::Observer(mesh::MainBoard &board, mesh::Radio &radio, mesh::Millisecond
   // where the object lives, not a property of the class.
   last_ntp_attempt = 0;
   ntp_done = false;
+  ntp_error[0] = '\0';
   n_publish_errors = 0;
   n_queue_drops = 0;
   _q_head = _q_tail = _q_count = 0;
@@ -209,22 +236,29 @@ void Observer::begin(FILESYSTEM *fs) {
   // connect can only fail. loop() retries every 5 s once the link is up.
 }
 
-// Send a standard 48-byte NTP request to NTP_SERVER and, if a reply arrives,
-// extract the transmit timestamp and set the RTC. Best-effort: failures (no
-// socket, link down, DNS failure, timeout) just leaves the clock untouched.
-bool Observer::syncTimeFromNTP() {
+// Send a 48-byte SNTP request to NTP_SERVER and validate the reply before
+// trusting it. On success the RTC agrees with the server: stepped forward when
+// behind, stepped back only past NTP_STEP_BACK_MIN_S, left alone inside that
+// tolerance. Best-effort: any failure (no socket, link down, DNS, timeout,
+// rejected reply) leaves the clock untouched and is kept in ntp_error.
+bool Observer::syncTimeFromNTP(int32_t *offset) {
   EthernetUDP udp;
   if (!udp.begin(NTP_LOCAL_PORT)) {
-    Serial.println("WARN: NTP: no free UDP socket");
+    snprintf(ntp_error, sizeof(ntp_error), "no free UDP socket");
+    Serial.printf("WARN: NTP: %s\n", ntp_error);
     return false;
   }
 
-  uint8_t pkt[NTP_PACKET_SIZE];
-  memset(pkt, 0, sizeof(pkt));
-  pkt[0] = 0b11100011; // LI=3 (unsynced), VN=4, Mode=3 (client)
-  pkt[1] = 0;          // stratum
-  pkt[2] = 6;          // polling interval
-  pkt[3] = 0xEC;       // peer clock precision
+  uint8_t req[NTP_PACKET_SIZE];
+  memset(req, 0, sizeof(req));
+  req[0] = 0b11100011; // LI=3 (unsynced), VN=4, Mode=3 (client)
+  req[1] = 0;          // stratum
+  req[2] = 6;          // polling interval
+  req[3] = 0xEC;       // peer clock precision
+  // Random transmit timestamp. The server echoes it back as the originate
+  // timestamp, which tells the answer to this request apart from a late reply to
+  // an earlier attempt or any other datagram landing on NTP_LOCAL_PORT.
+  getRNG()->random(&req[40], 8);
 
   IPAddress ip = IPAddress();
   bool connectionSuccess;
@@ -234,42 +268,53 @@ bool Observer::syncTimeFromNTP() {
     connectionSuccess = udp.beginPacket(NTP_SERVER, NTP_PORT);
   }
 
-  if (!connectionSuccess || udp.write(pkt, NTP_PACKET_SIZE) != NTP_PACKET_SIZE || !udp.endPacket()) {
-    Serial.println("WARN: NTP: send failed (DNS/link?)");
+  if (!connectionSuccess || udp.write(req, NTP_PACKET_SIZE) != NTP_PACKET_SIZE || !udp.endPacket()) {
+    snprintf(ntp_error, sizeof(ntp_error), "send failed (DNS/link?)");
+    Serial.printf("WARN: NTP: %s\n", ntp_error);
     udp.stop();
     return false;
   }
 
-  // Wait for the reply.
+  uint8_t rsp[NTP_PACKET_SIZE];
   uint32_t start = millis();
   while (millis() - start < 1500) {
-    if (udp.parsePacket() >= NTP_PACKET_SIZE) {
-      udp.read(pkt, NTP_PACKET_SIZE);
-      udp.stop();
+    if (udp.parsePacket() < NTP_PACKET_SIZE) continue;
+    udp.read(rsp, NTP_PACKET_SIZE);
+    if (memcmp(&rsp[24], &req[40], 8) != 0) continue; // not the answer to this request
+    udp.stop();
 
-      // Transmit timestamp (seconds since 1900).
-      uint32_t secs1900 = ((uint32_t)pkt[40] << 24) | ((uint32_t)pkt[41] << 16) | ((uint32_t)pkt[42] << 8) |
-                          (uint32_t)pkt[43];
-
-      if (secs1900 <= NTP_UNIX_OFFSET) {
-        Serial.println("WARN: NTP: implausible reply, ignoring");
-        return false;
-      }
-      uint32_t epoch = secs1900 - NTP_UNIX_OFFSET;
-
-      // Never let the clock jump backwards.
-      if (epoch > getRTCClock()->getCurrentTime()) {
-        getRTCClock()->setCurrentTime(epoch);
-      }
-
-      Serial.print("INFO: NTP time set, epoch=");
-      Serial.println(getRTCClock()->getCurrentTime());
-      return true;
+    uint8_t li = rsp[0] >> 6;
+    uint8_t mode = rsp[0] & 0x07;
+    uint8_t stratum = rsp[1];
+    uint32_t epoch = readBE32(&rsp[40]) - NTP_UNIX_OFFSET; // transmit timestamp
+    // Mode 4 is a server reply. LI 3 is a server that is not synchronised itself;
+    // stratum 0 is a kiss-o'-death (rate limit, access denied), 16 unsynchronised.
+    if (mode != 4 || li == 3 || stratum == 0 || stratum > 15 || epoch < NTP_MIN_EPOCH ||
+        epoch > NTP_MAX_EPOCH) {
+      snprintf(ntp_error, sizeof(ntp_error), "reply rejected (mode=%u li=%u stratum=%u epoch=%lu)", mode, li,
+               stratum, (unsigned long)epoch);
+      Serial.printf("WARN: NTP: %s\n", ntp_error);
+      return false;
     }
+
+    int32_t diff = (int32_t)(epoch - getRTCClock()->getCurrentTime());
+    if (offset) *offset = diff;
+    if (ntpShouldStep(diff)) {
+      getRTCClock()->setCurrentTime(epoch);
+      Serial.printf("INFO: NTP: clock stepped by %+ld s, epoch=%lu\n", (long)diff, (unsigned long)epoch);
+    } else if (diff < 0) {
+      Serial.printf("INFO: NTP: clock %ld s ahead, under the %d s step-back threshold, left as is\n",
+                    (long)-diff, (int)NTP_STEP_BACK_MIN_S);
+    } else {
+      Serial.println("INFO: NTP: clock already in sync");
+    }
+    ntp_error[0] = '\0';
+    return true;
   }
 
   udp.stop();
-  Serial.println("WARN: NTP: no reply (timeout)");
+  snprintf(ntp_error, sizeof(ntp_error), "no reply (timeout)");
+  Serial.printf("WARN: NTP: %s\n", ntp_error);
   return false;
 }
 
@@ -825,10 +870,15 @@ void Observer::handleCommand(uint32_t sender_timestamp, char *command, char *rep
     return;
   }
   if (matchCmd(command, "ntpsync") != NULL) {
-    if (syncTimeFromNTP()) {
-      snprintf(reply, 160, "OK clock synced (epoch=%lu)", (unsigned long)getRTCClock()->getCurrentTime());
+    int32_t offset = 0;
+    if (!syncTimeFromNTP(&offset)) {
+      snprintf(reply, 160, "ERR NTP: %s", ntp_error);
+    } else if (ntpShouldStep(offset)) {
+      snprintf(reply, 160, "OK clock stepped by %+ld s (epoch=%lu)", (long)offset,
+               (unsigned long)getRTCClock()->getCurrentTime());
     } else {
-      snprintf(reply, 160, "ERR NTP sync failed (check link/DNS)");
+      snprintf(reply, 160, "OK clock within %d s of NTP (offset %+ld s), left as is", (int)NTP_STEP_BACK_MIN_S,
+               (long)offset);
     }
     return;
   }
