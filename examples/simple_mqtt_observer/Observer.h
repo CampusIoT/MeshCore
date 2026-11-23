@@ -94,6 +94,10 @@ class Observer : public MyMesh {
 
   bool ntp_done;
 
+  // Why the last NTP attempt failed, for the `ntpsync` reply: over the MQTT CLI
+  // the serial log that says it is out of reach.
+  char ntp_error[64];
+
   // Packets dropped because publish() failed (broker unreachable at send time).
   uint32_t n_publish_errors;
   // Packets dropped because the ring was full (outage longer than it covers).
@@ -156,9 +160,10 @@ private:
   bool connectMQTT();
 
 
-  // Query an NTP server over UDP and set the RTC from the result. Called automatically once the network is up
-  // (DHCP/static), and via the `ntpsync` command. Returns true if the clock was updated.
-  bool syncTimeFromNTP();
+  // Query an NTP server over UDP and bring the RTC in line with a validated reply. Called automatically once
+  // the network is up (DHCP/static), and via the `ntpsync` command. Returns true when a valid reply arrived,
+  // whether or not the clock had to be stepped; `offset` gets server time minus clock time, in seconds.
+  bool syncTimeFromNTP(int32_t *offset = nullptr);
 
   static void notifyAll(char *topic, uint8_t *payload, unsigned int length) {
     if (Observer::instance != nullptr) {

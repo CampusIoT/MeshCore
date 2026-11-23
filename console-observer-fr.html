@@ -586,7 +586,7 @@
             <tr><td class="c">netset dns &lt;a.b.c.d&gt;</td><td class="d">Résolveur. Non renseigné, la passerelle est reprise.</td><td class="d"><span class="tag tag-boot">reboot</span></td></tr>
             <tr><td class="c">netset mac &lt;aa:bb:…&gt;</td><td class="d">Adresse MAC. Non renseignée, elle est dérivée de l'identifiant de la puce.</td><td class="d"><span class="tag tag-boot">reboot</span></td></tr>
             <tr><td class="c">eth.status</td><td class="d">IP courante et port de la console, ou <code>not connected</code>.</td><td class="d">Immédiat</td></tr>
-            <tr><td class="c">ntpsync</td><td class="d">Force une synchronisation de l'horloge. Sinon automatique dans la première minute après la montée du lien.</td><td class="d">Immédiat</td></tr>
+            <tr><td class="c">ntpsync</td><td class="d">Force une synchronisation de l'horloge. Sinon automatique dans la première minute après la montée du lien. L'horloge est toujours avancée si elle retarde, mais reculée seulement si elle avance de plus de 2 min. La réponse donne l'écart mesuré, ou la raison de l'échec.</td><td class="d">Immédiat</td></tr>
             <tr><td class="c">clock</td><td class="d">Heure courante en UTC.</td><td class="d">Immédiat</td></tr>
             <tr><td class="c">clock sync</td><td class="d">Aligne l'horloge sur celle de l'appareil distant.</td><td class="d">Immédiat</td></tr>
             <tr><td class="c">time &lt;epoch&gt;</td><td class="d">Fixe l'heure sur un timestamp Unix.</td><td class="d">Immédiat</td></tr>
