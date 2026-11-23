@@ -375,14 +375,25 @@ No decoding is done with this observer, it's up to the client of the broker to d
 */
 void Observer::logRxRaw(float snr, float rssi, const uint8_t raw[], int len) {
   MyMesh::logRxRaw(snr, rssi, raw, len);
-  queueRx(snr, rssi, raw, len, false);
+  queueRx(snr, rssi, raw, len, SAMPLE_RX);
 }
 
 void Observer::logRxBadCrc(float snr, float rssi, const uint8_t raw[], int len) {
-  queueRx(snr, rssi, raw, len, true);
+  queueRx(snr, rssi, raw, len, SAMPLE_BADRX);
 }
 
-void Observer::queueRx(float snr, float rssi, const uint8_t raw[], int len, bool bad_crc) {
+void Observer::logRxHeaderError(float channel_rssi) {
+  // Stamped when the failed header is detected, a few symbols into the frame,
+  // not at its end like an RX sample. Nothing else to keep: no length, no bytes.
+  Sample &s = pushSample();
+  wallClock(s.timestamp, s.ms);
+  s.kind = SAMPLE_BADHDR;
+  s.rssi = channel_rssi;
+  s.snr = 0;
+  s.len = 0;
+}
+
+void Observer::queueRx(float snr, float rssi, const uint8_t raw[], int len, SampleKind kind) {
   if (len <= 0 || len > (int)MAX_TRANS_UNIT) {
     return; // defensive: never index the ring with an out-of-range length
   }
@@ -391,8 +402,7 @@ void Observer::queueRx(float snr, float rssi, const uint8_t raw[], int len, bool
   // Observer.h for why publishing from this call site can freeze the node.
   Sample &s = pushSample();
   wallClock(s.timestamp, s.ms); // Unix epoch, not uptime
-  s.tx = false;
-  s.bad_crc = bad_crc;
+  s.kind = kind;
   s.rssi = rssi;
   s.snr = snr;
   s.len = (uint16_t)len;
@@ -409,8 +419,7 @@ void Observer::logTx(mesh::Packet *pkt, int len) {
   // scoped packet.
   Sample &s = pushSample();
   wallClock(s.timestamp, s.ms);
-  s.tx = true;
-  s.bad_crc = false;
+  s.kind = SAMPLE_TX;
   s.rssi = 0;
   s.snr = 0;
   s.len = pkt->writeTo(s.raw);
@@ -488,19 +497,27 @@ size_t Observer::formatSample(const Sample &s, char *out, size_t out_size) {
   // `direction` as other MeshCore observers publish it. An emission has no
   // RSSI or SNR, so a tx sample leaves both out rather than send zeros. A frame
   // whose payload CRC failed goes out as "direction":"badrx": its length and
-  // signal are real, at least one of its bytes is not.
+  // signal are real, at least one of its bytes is not. A failed header
+  // ("badhdr") has no length nor bytes; its RSSI is the channel's, read while
+  // the sender was still on air, a different quantity from a packet's RSSI and
+  // so under its own key.
   int n;
-  if (s.tx) {
+  if (s.kind == SAMPLE_TX) {
     n = snprintf(out, out_size,
                  "{\"timestamp\":%s,\"gateway\":\"%s\",\"pub_key\":\"%s\","
                  "\"length\":%u,\"data\":\"%s\",\"direction\":\"tx\"}",
                  ts, name_escaped, pub_key_string, (unsigned)s.len, hexStr);
+  } else if (s.kind == SAMPLE_BADHDR) {
+    n = snprintf(out, out_size,
+                 "{\"timestamp\":%s,\"gateway\":\"%s\",\"pub_key\":\"%s\","
+                 "\"channel_rssi\":%.1f,\"direction\":\"badhdr\"}",
+                 ts, name_escaped, pub_key_string, (double)s.rssi);
   } else {
     n = snprintf(out, out_size,
                  "{\"timestamp\":%s,\"gateway\":\"%s\",\"pub_key\":\"%s\","
                  "\"rssi\":%.1f,\"snr\":%.2f,\"length\":%u,\"data\":\"%s\",\"direction\":\"%s\"}",
                  ts, name_escaped, pub_key_string, (double)s.rssi, (double)s.snr, (unsigned)s.len, hexStr,
-                 s.bad_crc ? "badrx" : "rx");
+                 s.kind == SAMPLE_BADRX ? "badrx" : "rx");
   }
 
   if (n < 0) return 0;
