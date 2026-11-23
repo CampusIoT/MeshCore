@@ -114,7 +114,7 @@ class Observer : public MyMesh {
   uint32_t n_queue_drops;
 
   // --- Deferred publish queue -------------------------------------------------
-  // logRxRaw() and logRxBadCrc() are called from Dispatcher::checkRecv(), logTx()
+  // logRxRaw(), logRxBadCrc() and logRxHeaderError() are called from Dispatcher::checkRecv(), logTx()
   // from Dispatcher::loop() when a send completes. Publishing from any is unsafe: EthernetClass::socketSend() spins with NO timeout, first waiting for
   // W5100S TX-buffer space and then for SEND_OK. A hung broker or a stalled TCP
   // connection therefore freezes the whole mesh node - no packet reception, no
@@ -123,11 +123,18 @@ class Observer : public MyMesh {
   //
   // So the hooks only copy the sample into this fixed ring, and loop() does
   // the blocking work. Statically sized: no allocation on the radio path.
+  // What a sample is, published as its `direction`.
+  enum SampleKind : uint8_t {
+    SAMPLE_RX,     // received frame
+    SAMPLE_BADRX,  // payload CRC failed: length and signal real, raw holds corrupt bytes
+    SAMPLE_BADHDR, // header CRC failed: no length nor raw, rssi is the channel RSSI
+    SAMPLE_TX,     // transmitted by this node: rssi and snr are meaningless
+  };
+
   struct Sample {
     uint32_t timestamp;
     int16_t ms; // milliseconds past `timestamp`, -1 when there is no NTP anchor
-    bool tx;      // transmitted by this node: rssi and snr are meaningless
-    bool bad_crc; // received with a failed payload CRC: raw holds corrupt bytes
+    SampleKind kind;
     float rssi;
     float snr;
     uint16_t len;
@@ -151,6 +158,7 @@ public:
   void logRxRaw(float snr, float rssi, const uint8_t raw[], int len);
   // logRx can be used for MeshCore's packets with a valid header but by default, listens to any packet.
   void logRxBadCrc(float snr, float rssi, const uint8_t raw[], int len);
+  void logRxHeaderError(float channel_rssi);
   void logTx(mesh::Packet *pkt, int len);
 
   void begin(FILESYSTEM *fs);
@@ -212,8 +220,8 @@ private:
   /* Claim the ring slot for a new sample, dropping the oldest one when the ring is full. */
   Sample &pushSample();
 
-  /* Queue a received frame, good or with a failed payload CRC. */
-  void queueRx(float snr, float rssi, const uint8_t raw[], int len, bool bad_crc);
+  /* Queue a received frame, good (SAMPLE_RX) or with a failed payload CRC (SAMPLE_BADRX). */
+  void queueRx(float snr, float rssi, const uint8_t raw[], int len, SampleKind kind);
 
   /* Serialise and publish at most one queued sample. Called from loop(), where blocking on the
    * socket is acceptable. Returns true if a sample was dequeued (whether or not it published). */
