@@ -148,6 +148,24 @@ static void stripTrailingSlashes(char *s) {
 #define NTP_STEP_BACK_MIN_S 120
 #endif
 
+// Resync period once the first sync is done or its window has closed. millis()
+// runs off the 32 kHz crystal, typically ~20 ppm off, so the NTP anchor loses
+// about 70 ms an hour.
+#ifndef NTP_RESYNC_MS
+#define NTP_RESYNC_MS 3600000UL
+#endif
+
+// An anchor older than this is dropped, and timestamps fall back to the RTC's
+// whole seconds rather than carry milliseconds that have drifted by more than a
+// second. Also keeps every millis() delta far from its 49-day wrap.
+#ifndef NTP_ANCHOR_MAX_AGE_MS
+#define NTP_ANCHOR_MAX_AGE_MS 86400000UL
+#endif
+
+static uint32_t fracToMs(uint32_t frac) {
+  return (uint32_t)(((uint64_t)frac * 1000) >> 32);
+}
+
 static bool ntpShouldStep(int32_t offset) {
   return offset > 0 || offset < -(int32_t)NTP_STEP_BACK_MIN_S;
 }
@@ -182,6 +200,10 @@ Observer::Observer(mesh::MainBoard &board, mesh::Radio &radio, mesh::Millisecond
   last_ntp_attempt = 0;
   ntp_done = false;
   ntp_error[0] = '\0';
+  ntp_anchor_secs = 0;
+  ntp_anchor_millis = 0;
+  ntp_anchor_ms = 0;
+  ntp_anchor_valid = false;
   n_publish_errors = 0;
   n_queue_drops = 0;
   _q_head = _q_tail = _q_count = 0;
@@ -268,6 +290,7 @@ bool Observer::syncTimeFromNTP(int32_t *offset) {
     connectionSuccess = udp.beginPacket(NTP_SERVER, NTP_PORT);
   }
 
+  uint32_t sent_at = millis();
   if (!connectionSuccess || udp.write(req, NTP_PACKET_SIZE) != NTP_PACKET_SIZE || !udp.endPacket()) {
     snprintf(ntp_error, sizeof(ntp_error), "send failed (DNS/link?)");
     Serial.printf("WARN: NTP: %s\n", ntp_error);
@@ -279,6 +302,7 @@ bool Observer::syncTimeFromNTP(int32_t *offset) {
   uint32_t start = millis();
   while (millis() - start < 1500) {
     if (udp.parsePacket() < NTP_PACKET_SIZE) continue;
+    uint32_t recv_at = millis();
     udp.read(rsp, NTP_PACKET_SIZE);
     if (memcmp(&rsp[24], &req[40], 8) != 0) continue; // not the answer to this request
     udp.stop();
@@ -296,6 +320,22 @@ bool Observer::syncTimeFromNTP(int32_t *offset) {
       Serial.printf("WARN: NTP: %s\n", ntp_error);
       return false;
     }
+
+    // Anchor the published clock on this reply, at recv_at. The server stamped
+    // T2 on arrival and T3 on departure; the round trip minus that hold time is
+    // network delay, half of it spent on the way back.
+    uint32_t t3_ms = fracToMs(readBE32(&rsp[44]));
+    uint32_t t2_ms = fracToMs(readBE32(&rsp[36]));
+    int32_t hold = (int32_t)((readBE32(&rsp[40]) - readBE32(&rsp[32])) * 1000u + t3_ms - t2_ms);
+    int32_t rtt = (int32_t)(recv_at - sent_at);
+    int32_t delay = rtt - hold;
+    if (delay < 0) delay = 0;
+    if (delay > rtt) delay = rtt;
+    uint32_t at_ms = t3_ms + (uint32_t)delay / 2;
+    ntp_anchor_secs = epoch + at_ms / 1000;
+    ntp_anchor_ms = (uint16_t)(at_ms % 1000);
+    ntp_anchor_millis = recv_at;
+    ntp_anchor_valid = true;
 
     int32_t diff = (int32_t)(epoch - getRTCClock()->getCurrentTime());
     if (offset) *offset = diff;
@@ -316,6 +356,17 @@ bool Observer::syncTimeFromNTP(int32_t *offset) {
   snprintf(ntp_error, sizeof(ntp_error), "no reply (timeout)");
   Serial.printf("WARN: NTP: %s\n", ntp_error);
   return false;
+}
+
+void Observer::wallClock(uint32_t &secs, int16_t &ms) {
+  if (ntp_anchor_valid) {
+    uint32_t at_ms = ntp_anchor_ms + (millis() - ntp_anchor_millis);
+    secs = ntp_anchor_secs + at_ms / 1000;
+    ms = (int16_t)(at_ms % 1000);
+  } else {
+    secs = getRTCClock()->getCurrentTime();
+    ms = -1;
+  }
 }
 
 /*
@@ -342,7 +393,7 @@ void Observer::logRxRaw(float snr, float rssi, const uint8_t raw[], int len) {
   }
 
   RxSample &s = _queue[_q_head];
-  s.timestamp = getRTCClock()->getCurrentTime(); // Unix epoch (set via NTP), not uptime
+  wallClock(s.timestamp, s.ms); // Unix epoch, not uptime
   s.rssi = rssi;
   s.snr = snr;
   s.len = (uint16_t)len;
@@ -393,11 +444,20 @@ size_t Observer::formatSample(const RxSample &s, char *out, size_t out_size) {
   // TODO: base64 is more compact
   mesh::Utils::toHex(hexStr, s.raw, s.len);
 
+  // Epoch seconds with three decimals when the NTP anchor gives milliseconds,
+  // the fraction in the timestamp itself as other MeshCore observers publish it;
+  // a bare integer says the sub-second part is unknown.
+  char ts[16];
+  if (s.ms >= 0) {
+    snprintf(ts, sizeof(ts), "%lu.%03d", (unsigned long)s.timestamp, (int)s.ms);
+  } else {
+    snprintf(ts, sizeof(ts), "%lu", (unsigned long)s.timestamp);
+  }
+
   int n = snprintf(out, out_size,
-                   "{\"timestamp\":%lu,\"gateway\":\"%s\",\"pub_key\":\"%s\","
+                   "{\"timestamp\":%s,\"gateway\":\"%s\",\"pub_key\":\"%s\","
                    "\"rssi\":%.1f,\"snr\":%.2f,\"length\":%u,\"data\":\"%s\"}",
-                   (unsigned long)s.timestamp, name_escaped, pub_key_string, (double)s.rssi,
-                   (double)s.snr, (unsigned)s.len, hexStr);
+                   ts, name_escaped, pub_key_string, (double)s.rssi, (double)s.snr, (unsigned)s.len, hexStr);
 
   if (n < 0) return 0;
   return (size_t)n >= out_size ? out_size - 1 : (size_t)n; // snprintf truncates, never overruns
@@ -466,6 +526,13 @@ void Observer::loop() {
 
   unsigned long now = millis();
 
+  // Checked before the link test below, which returns early while the link is
+  // down: an outage is exactly when the anchor ages out.
+  if (ntp_anchor_valid && now - ntp_anchor_millis > NTP_ANCHOR_MAX_AGE_MS) {
+    ntp_anchor_valid = false;
+    Serial.println("WARN: NTP: no valid reply for 24 h, timestamps back to whole seconds");
+  }
+
   // Nothing below works without an address, and Ethernet bring-up is asynchronous:
   // ethernet_task() is still probing the controller and negotiating DHCP while
   // loop() already runs. After a soft `reboot` that stretch is much longer than
@@ -495,12 +562,17 @@ void Observer::loop() {
   }
 
   // NTP: keep trying for the first 60s after the link came up, every 5s, until
-  // it succeeds. Once it works (or the window closes) leave the clock alone.
+  // it succeeds. Once it works (or the window closes), resync every
+  // NTP_RESYNC_MS to keep the anchor fresh; a failed resync waits for the next
+  // period, the anchor covering the gap until it ages out.
   if (!ntp_done) {
     if (now - last_ntp_attempt > 5000) {
       last_ntp_attempt = now;
       ntp_done = (now - link_up_at > 60000UL || syncTimeFromNTP());
     }
+  } else if (now - last_ntp_attempt > NTP_RESYNC_MS) {
+    last_ntp_attempt = now;
+    syncTimeFromNTP();
   }
 
   // Handle MQTT reconnection
