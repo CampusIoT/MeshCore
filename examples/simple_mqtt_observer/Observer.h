@@ -22,14 +22,14 @@
 // Worst-case bytes PubSubClient hands the socket in one write():
 //   fixed header (<=5) + 2-byte topic length + topic (<=128) + payload.
 // Payload worst case is a 255-byte packet: 510 hex chars, plus the 32-char pub
-// key, a 31-char node name, timestamp/rssi/snr/length and JSON punctuation -
-// about 710 B. The W5100S socket TX buffer is 2048 B (SSIZE), so waiting for
+// key, a 31-char node name, timestamp (with milliseconds)/rssi/snr/length and
+// JSON punctuation - about 715 B. The W5100S socket TX buffer is 2048 B (SSIZE), so waiting for
 // this much free space is satisfiable rather than a deadlock.
 #ifndef OBSERVER_MAX_WIRE_LEN
 #define OBSERVER_MAX_WIRE_LEN 1024
 #endif
 
-// Max serialised JSON payload, from the same derivation as above (~710 B worst
+// Max serialised JSON payload, from the same derivation as above (~715 B worst
 // case). snprintf() truncates rather than overruns if that estimate is ever off.
 #ifndef OBSERVER_JSON_MAX
 #define OBSERVER_JSON_MAX 800
@@ -98,6 +98,16 @@ class Observer : public MyMesh {
   // the serial log that says it is out of reach.
   char ntp_error[64];
 
+  // Wall clock for the published timestamps, anchored on the last valid NTP
+  // reply: UTC was ntp_anchor_secs + ntp_anchor_ms/1000 when millis() read
+  // ntp_anchor_millis. The RTC has whole seconds only and is not stepped back
+  // for small offsets, so it cannot carry milliseconds; the anchor can, until
+  // it ages out (NTP_ANCHOR_MAX_AGE_MS).
+  uint32_t ntp_anchor_secs;
+  uint32_t ntp_anchor_millis;
+  uint16_t ntp_anchor_ms;
+  bool ntp_anchor_valid;
+
   // Packets dropped because publish() failed (broker unreachable at send time).
   uint32_t n_publish_errors;
   // Packets dropped because the ring was full (outage longer than it covers).
@@ -115,6 +125,7 @@ class Observer : public MyMesh {
   // the blocking work. Statically sized: no allocation on the receive path.
   struct RxSample {
     uint32_t timestamp;
+    int16_t ms; // milliseconds past `timestamp`, -1 when there is no NTP anchor
     float rssi;
     float snr;
     uint16_t len;
@@ -164,6 +175,10 @@ private:
   // the network is up (DHCP/static), and via the `ntpsync` command. Returns true when a valid reply arrived,
   // whether or not the clock had to be stepped; `offset` gets server time minus clock time, in seconds.
   bool syncTimeFromNTP(int32_t *offset = nullptr);
+
+  // Current UTC for a published sample: from the NTP anchor with milliseconds when there is one, else the
+  // RTC's whole seconds and ms = -1.
+  void wallClock(uint32_t &secs, int16_t &ms);
 
   static void notifyAll(char *topic, uint8_t *payload, unsigned int length) {
     if (Observer::instance != nullptr) {
