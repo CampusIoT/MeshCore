@@ -16,6 +16,7 @@ protected:
   PhysicalLayer* _radio;
   mesh::MainBoard* _board;
   uint32_t n_recv, n_sent, n_recv_errors;
+  int _bad_crc_len;
   int16_t _noise_floor, _threshold;
   bool _cad_enabled;
   uint16_t _num_floor_samples;
@@ -33,11 +34,13 @@ public:
   RadioLibWrapper(PhysicalLayer& radio, mesh::MainBoard& board)
     : _radio(&radio), _board(&board), _preamble_sf(0) {
     n_recv = n_sent = n_recv_errors = 0;
+    _bad_crc_len = 0;
   }
 
   void begin() override;
   virtual void powerOff() { _radio->sleep(); }
   int recvRaw(uint8_t* bytes, int sz) override;
+  int getLastBadCrcLen() const override { return _bad_crc_len; }
   uint32_t getEstAirtimeFor(int len_bytes) override;
   bool startSendRaw(const uint8_t* bytes, int len) override;
   bool isSendComplete() override;

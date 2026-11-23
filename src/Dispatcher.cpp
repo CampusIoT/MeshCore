@@ -213,6 +213,10 @@ void Dispatcher::checkRecv() {
         }
       }
     } else {
+      int bad_len = _radio->getLastBadCrcLen();
+      if (bad_len > 0) {
+        logRxBadCrc(_radio->getLastSNR(), _radio->getLastRSSI(), raw, bad_len);
+      }
       pkt = NULL;
     }
   }

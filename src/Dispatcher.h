@@ -32,6 +32,12 @@ public:
   virtual int recvRaw(uint8_t* bytes, int sz) = 0;
 
   /**
+   * \returns  length of the frame the last recvRaw() returned 0 for because its payload CRC failed, else 0.
+   *           Its (corrupt) bytes were left in the buffer passed to that recvRaw().
+  */
+  virtual int getLastBadCrcLen() const { return 0; }
+
+  /**
    * \returns  estimated transmit air-time needed for packet of 'len_bytes', in milliseconds.
   */
   virtual uint32_t getEstAirtimeFor(int len_bytes) = 0;
@@ -158,6 +164,7 @@ protected:
   virtual DispatcherAction onRecvPacket(Packet* pkt) = 0;
 
   virtual void logRxRaw(float snr, float rssi, const uint8_t raw[], int len) { }   // custom hook
+  virtual void logRxBadCrc(float snr, float rssi, const uint8_t raw[], int len) { }   // frame dropped on a bad payload CRC
 
   virtual void logRx(Packet* packet, int len, float score) { }   // hooks for custom logging
   virtual void logTx(Packet* packet, int len) { }

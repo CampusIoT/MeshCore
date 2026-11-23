@@ -127,6 +127,7 @@ bool RadioLibWrapper::isInRecvMode() const {
 
 int RadioLibWrapper::recvRaw(uint8_t* bytes, int sz) {
   int len = 0;
+  _bad_crc_len = 0;
   if (state & STATE_INT_READY) {
     len = _radio->getPacketLength();
     if (len > 0) {
@@ -137,6 +138,9 @@ int RadioLibWrapper::recvRaw(uint8_t* bytes, int sz) {
       }
       if (err != RADIOLIB_ERR_NONE) {
         MESH_DEBUG_PRINTLN("RadioLibWrapper: error: readData(%d)", err);
+        // RadioLib reads the frame before reporting a bad CRC, so its bytes are
+        // in `bytes`; the length comes from the header, which has its own CRC.
+        if (err == RADIOLIB_ERR_CRC_MISMATCH) { _bad_crc_len = len; }
         len = 0;
         n_recv_errors++;
       } else {
