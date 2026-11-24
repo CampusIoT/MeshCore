@@ -49,6 +49,24 @@
 #define MQTT_RECONNECT_MAX_MS 60000
 #endif
 
+// PubSubClient's socket timeout, in seconds: how long it waits for each missing
+// byte of a packet it has started to read, and for the CONNACK. loop() is frozen
+// meanwhile, radio and cable check included. It used to be 10 s; on a healthy
+// link the bytes of one packet arrive within milliseconds and the CONNACK within
+// a round trip, and this observer has no TLS handshake to wait for.
+#ifndef MQTT_SOCKET_TIMEOUT_S
+#define MQTT_SOCKET_TIMEOUT_S 3
+#endif
+
+// How long the Ethernet link must stay down before the observer drops its MQTT
+// connection. Shorter cuts are left to TCP, which carries the connection over
+// without losing anything. The PHY reports the link back only once it has
+// renegotiated with the switch, typically 1 to 3 s after the cable is replugged,
+// so 5 s lets a 2 s unplug through.
+#ifndef OBSERVER_CABLE_LOSS_MS
+#define OBSERVER_CABLE_LOSS_MS 5000
+#endif
+
 struct MQTTConfig { // TODO : refactor for ObserverConfig
   /*
   Config detailing Ethernet settings. Currently supports IPv4-type addresses.
@@ -88,6 +106,22 @@ class Observer : public MyMesh {
   // millis() when an address first appeared, 0 while the link is still coming
   // up. Anchors the NTP window to link-up rather than to boot.
   unsigned long link_up_at;
+
+  // Cable state from the PHY, polled once a second by loop() after link-up.
+  // Unplugging the cable does not close the TCP socket: the observer keeps
+  // believing it is connected until a keepalive or a publish times out, a minute
+  // or more, while the broker has dropped it. Watching the PHY lets loop() drop
+  // the connection once the link has been down for OBSERVER_CABLE_LOSS_MS, and
+  // reconnect within seconds of the cable coming back.
+  unsigned long last_link_check;
+  unsigned long link_down_at; // when the PHY first reported no link, valid while link_seen_down
+  bool link_seen_down;
+  bool cable_ok; // false once the link has been down for OBSERVER_CABLE_LOSS_MS
+
+  // Time spent in our MQTT callback during the current mqttClient.loop() call, so
+  // loop() can tell a slow callback (a fwupdate commit decodes the whole image)
+  // from PubSubClient waiting on a packet that stopped arriving.
+  unsigned long callback_ms;
 
   // Last connection-failure state already printed, so an unchanged failure is
   // reported once rather than on every retry. Seeded to MQTT_CONNECTED so the
@@ -180,10 +214,10 @@ public:
   void savePrefs();
   void handleCommand(uint32_t sender_timestamp, char *command, char *reply);
 
-  /* The persisted network settings, for main.cpp to hand to the Ethernet task before it
+  /* The persisted network settings, for setup() to hand to the Ethernet task before it
    * starts. Bring-up is owned by ethernet_task() alone; this class only stores the config.
-   * EthernetCLI.h defines file-scope statics and must stay included by main.cpp only, so
-   * the wiring cannot live here. */
+   * The Ethernet helpers define file-scope statics and must stay included by the sketch's
+   * translation unit only, so the wiring cannot live here. */
   const MQTTConfig::NetworkConfig &getNetworkConfig() const { return config.network; }
 
 private:
@@ -204,7 +238,9 @@ private:
 
   static void notifyAll(char *topic, uint8_t *payload, unsigned int length) {
     if (Observer::instance != nullptr) {
+      const unsigned long start = millis();
       Observer::instance->handleMQTTMessage(topic, payload, length);
+      Observer::instance->callback_ms += millis() - start;
     }
   }
 

@@ -194,6 +194,11 @@ Observer::Observer(mesh::MainBoard &board, mesh::Radio &radio, mesh::Millisecond
   reconnect_interval = MQTT_RECONNECT_MIN_MS;
   last_logged_mqtt_state = MQTT_CONNECTED;
   link_up_at = 0;
+  last_link_check = 0;
+  link_down_at = 0;
+  link_seen_down = false;
+  cable_ok = true;
+  callback_ms = 0;
   // Both are read in loop() before anything writes them. `the_mesh` is a global,
   // so static zero-initialisation covers it today - but that is an accident of
   // where the object lives, not a property of the class.
@@ -250,9 +255,12 @@ void Observer::begin(FILESYSTEM *fs) {
   mqttClient.setBufferSize(2048); // Allow larger JSON payloads
   //  Improve connection robustness
   mqttClient.setKeepAlive(60);     // Increase keepalive to 60s
-  mqttClient.setSocketTimeout(10); // Allow more time for TLS handshake/ops
+  // How long PubSubClient waits for each missing byte of a packet, and for the
+  // CONNACK. loop() is frozen meanwhile (no radio, no cable check), hence the
+  // short MQTT_SOCKET_TIMEOUT_S.
+  mqttClient.setSocketTimeout(MQTT_SOCKET_TIMEOUT_S);
 
-  // No connectMQTT() here. main.cpp calls this before ethernet_start_task(), so
+  // No connectMQTT() here. setup() calls this before ethernet_start_task(), so
   // neither ETHERNET_SPI_PORT.begin() nor Ethernet.init() has run yet: the
   // W5100S is uninitialised, socketBegin() bails on getChip() == 0, and the
   // connect can only fail. loop() retries every 5 s once the link is up.
@@ -398,8 +406,9 @@ void Observer::queueRx(float snr, float rssi, const uint8_t raw[], int len, Samp
     return; // defensive: never index the ring with an out-of-range length
   }
 
-  // Capture only - no JSON, no SPI, no TCP. See the Sample comment in
-  // Observer.h for why publishing from this call site can freeze the node.
+  // Capture only - no JSON, no SPI, no TCP. This runs on the radio path, and a
+  // socket send can spin with no timeout on a stalled connection: publishing
+  // from here could freeze the node. loop() publishes the queued sample.
   Sample &s = pushSample();
   wallClock(s.timestamp, s.ms); // Unix epoch, not uptime
   s.kind = kind;
@@ -622,6 +631,39 @@ void Observer::loop() {
     link_up_at = now;
   }
 
+  // Cable unplugged or replugged after link-up, read from the PHY. Unplugging
+  // does not close the TCP socket: without this, the observer would believe it
+  // is connected for a minute or more while the broker has dropped it.
+  // A link that comes back within OBSERVER_CABLE_LOSS_MS is left to TCP, which
+  // carries the connection over without losing anything. Past that, nothing below
+  // can work: drop the connection and skip NTP and MQTT rather than let reconnect
+  // attempts time out one after another and grow the backoff to a minute. stop()
+  // rather than disconnect(): DISCONNECT would be written into a dead socket and
+  // block until the W5100S gives up retransmitting. Whenever the link returns, the
+  // backoff is reset so that a connection lost meanwhile comes back at once.
+  if (now - last_link_check >= 1000) {
+    last_link_check = now;
+    if (Ethernet.linkStatus() != LinkOFF) {
+      if (link_seen_down) {
+        link_seen_down = false;
+        reconnect_interval = MQTT_RECONNECT_MIN_MS;
+        last_reconnect_attempt = now - MQTT_RECONNECT_MIN_MS - 1;
+        if (!cable_ok) {
+          cable_ok = true;
+          Serial.println("[INFO] ETH: cable back, reconnecting");
+        }
+      }
+    } else if (!link_seen_down) {
+      link_seen_down = true;
+      link_down_at = now;
+    } else if (cable_ok && now - link_down_at >= OBSERVER_CABLE_LOSS_MS) {
+      cable_ok = false;
+      Serial.println("[INFO] ETH: cable unplugged, MQTT connection dropped");
+      if (isConnected()) ethClient.stop();
+    }
+  }
+  if (!cable_ok) return;
+
   // NTP: keep trying for the first 60s after the link came up, every 5s, until
   // it succeeds. Once it works (or the window closes), resync every
   // NTP_RESYNC_MS to keep the anchor fresh; a failed resync waits for the next
@@ -649,7 +691,18 @@ void Observer::loop() {
       }
     }
   } else {
+    // PubSubClient gives up on a packet whose bytes stop arriving midway (cable
+    // pulled during a fwupdate chunk, say) after MQTT_SOCKET_TIMEOUT_S, but leaves
+    // the connection open: whatever follows would be parsed from the middle of
+    // that packet. A loop() that spent that long outside our own callback means
+    // it happened: drop the connection so the next one starts on a packet boundary.
+    callback_ms = 0;
+    const unsigned long loop_start = millis();
     mqttClient.loop();
+    if (millis() - loop_start - callback_ms >= MQTT_SOCKET_TIMEOUT_S * 1000UL && isConnected()) {
+      Serial.println("[WARN] MQTT: a packet stopped arriving midway, reconnecting");
+      ethClient.stop();
+    }
 
     // Drain at most ONE queued sample per pass. socketSend() can block for a
     // long time on a degraded link, so draining the whole ring in one pass
