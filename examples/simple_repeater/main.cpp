@@ -29,10 +29,10 @@ static char ethernet_command[160];
 #endif
 
 #if defined(ETHERNET_ENABLED) && defined(MQTT_OBSERVER)
-// Owned here, not in EthernetCLI.h: the Ethernet task starts asynchronously and
-// reads this after setup() has returned, so it must outlive the call. Keeping it
-// at file scope in a single .cpp avoids putting mutable state in a shared header,
-// where every including translation unit would get its own copy.
+// Owned here, not by the Ethernet helpers: the Ethernet task starts asynchronously
+// and reads this after setup() has returned, so it must outlive the call. Keeping it
+// at file scope in this translation unit avoids putting mutable state in a shared
+// header, where every including translation unit would get its own copy.
 static EthernetSettings eth_settings;
 #endif
 
