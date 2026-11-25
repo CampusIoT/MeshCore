@@ -6,10 +6,12 @@ decoder are implemented here, so the script runs on any Python 3.8+ without
 installing anything.
 
 Commands:
-  keygen KEYFILE                 create a signing key (outside any git checkout)
-  pack --key KEYFILE FW OUT.fwu  compress, check and sign a firmware image
-  send ... IMAGE.fwu             transfer a packed image to one observer
+  pack FW OUT.fwu                compress and check a firmware image
+  send ... IMAGE.fwu             sign a packed image for one observer and transfer it
   selftest                       Ed25519 known-answer test and LZMA round trip
+
+An image is signed with the private key of the observer it is sent to. `send` asks
+the observer for it over MQTT (`get prv.key`), or reads it from a file with --key.
 
 Never over a public broker: `send` refuses known public brokers and anonymous
 connections, exactly like the observer does. There is no override.
@@ -20,6 +22,7 @@ import hashlib
 import json
 import lzma
 import os
+import re
 import socket
 import ssl
 import struct
@@ -27,10 +30,9 @@ import sys
 import time
 import zipfile
 
-MANIFEST_MAGIC = b"MCFWU\x01\x00\x00"
+MANIFEST_MAGIC = b"MCFWU\x02\x00\x00"
 MANIFEST_FMT = "<8s32sIIIBBBB32s32s24s"
 MANIFEST_SIZE = struct.calcsize(MANIFEST_FMT)
-SIG_SIZE = 64
 FILTER_NONE = 0
 FILTER_ARMTHUMB = 1
 
@@ -68,6 +70,8 @@ def broker_refusal(host, user):
 
 
 # --- Ed25519 (RFC 8032, pure Python) -------------------------------------------------
+# Private keys are in the expanded 64-byte form a MeshCore node stores and prints with
+# `get prv.key`: the clamped scalar, then the prefix. A node keeps no seed.
 
 _P = 2**255 - 19
 _L = 2**252 + 27742317777372353535851937790883648493
@@ -135,23 +139,23 @@ def _pt_decode(b):
     return (x, y, 1, x * y % _P)
 
 
-def _expand(seed):
-    h = hashlib.sha512(seed).digest()
-    a = int.from_bytes(h[:32], "little")
-    a &= (1 << 254) - 8
-    a |= 1 << 254
-    return a, h[32:]
+def ed25519_expand(seed):
+    """The 64-byte private key of a 32-byte seed."""
+    h = bytearray(hashlib.sha512(seed).digest())
+    h[0] &= 248
+    h[31] &= 63
+    h[31] |= 64
+    return bytes(h)
 
 
-def ed25519_public(seed):
-    a, _ = _expand(seed)
-    return _pt_encode(_pt_mul(a, _G))
+def ed25519_public(prv):
+    return _pt_encode(_pt_mul(int.from_bytes(prv[:32], "little"), _G))
 
 
-def ed25519_sign(seed, msg):
-    a, prefix = _expand(seed)
-    pub = _pt_encode(_pt_mul(a, _G))
-    r = int.from_bytes(hashlib.sha512(prefix + msg).digest(), "little") % _L
+def ed25519_sign(prv, msg):
+    a = int.from_bytes(prv[:32], "little")
+    pub = ed25519_public(prv)
+    r = int.from_bytes(hashlib.sha512(prv[32:] + msg).digest(), "little") % _L
     rb = _pt_encode(_pt_mul(r, _G))
     k = int.from_bytes(hashlib.sha512(rb + pub + msg).digest(), "little") % _L
     return rb + int.to_bytes((r + k * a) % _L, 32, "little")
@@ -462,39 +466,27 @@ def check_decodes(raw, comp, dict_size, lc, lp, pb, filters, verbose=True):
         print(f"  reference decoder: OK ({time.monotonic() - t:.1f} s)")
 
 
-def git_checkout_of(path):
-    d = os.path.dirname(os.path.abspath(path))
-    while True:
-        if os.path.exists(os.path.join(d, ".git")):
-            return d
-        parent = os.path.dirname(d)
-        if parent == d:
-            return None
-        d = parent
+def parse_prv_key(data):
+    """The 64-byte key in an answer to `get prv.key`, whatever surrounds it, or None."""
+    # A console capture redirected by PowerShell may be UTF-16: drop its NULs.
+    text = data.replace(b"\0", b"").decode("ascii", "ignore")
+    m = re.search(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{128}(?![0-9A-Fa-f])", text)
+    return bytes.fromhex(m.group()) if m else None
 
 
-def load_seed(path):
-    with open(path, "r", encoding="ascii") as f:
-        seed = bytes.fromhex(f.read().strip())
-    if len(seed) != 32:
-        raise SystemExit(f"{path}: expected a 32-byte hex seed")
-    return seed
+def observer_id(prv):
+    """The id in the topics of the observer holding this private key."""
+    return ed25519_public(prv)[:4][::-1].hex()
 
 
-def cmd_keygen(args):
-    repo = git_checkout_of(args.keyfile)
-    if repo:
-        raise SystemExit(f"refusing to write a signing key inside the git checkout {repo}")
-    if os.path.exists(args.keyfile):
-        raise SystemExit(f"{args.keyfile} exists, not overwriting")
-    seed = os.urandom(32)
-    fd = os.open(args.keyfile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="ascii") as f:
-        f.write(seed.hex() + "\n")
-    pub = ed25519_public(seed).hex()
-    print(f"signing key written to {args.keyfile} - keep it private, never in a repository")
-    print(f"public key: {pub}")
-    print(f"build the fwupdate env with the environment variable OBSERVER_FWUPDATE_PUBKEY={pub}")
+def load_key(path, observer):
+    with open(path, "rb") as f:
+        prv = parse_prv_key(f.read())
+    if prv is None:
+        raise SystemExit(f"{path}: no private key in it (128 hex digits, the answer to `get prv.key`)")
+    if observer_id(prv) != observer:
+        raise SystemExit(f"{path}: this is the key of observer {observer_id(prv)}, not {observer}")
+    return prv
 
 
 def cmd_pack(args):
@@ -508,19 +500,13 @@ def cmd_pack(args):
             f"refusing to pack: the firmware does not contain the manifest magic {MANIFEST_MAGIC!r}, so it has no "
             "matching fwupdate receiver. Build the RAK_4631_observer_ethernet_fwupdate env."
         )
-    seed = load_seed(args.key)
     comp, filters = compress(raw, args.dict, args.lc, args.lp, args.pb)
     label = args.label or time.strftime("%Y%m%d-%H%M%S", time.gmtime())
     manifest = build_manifest(args.target, raw, comp, args.dict, args.lc, args.lp, args.pb, FILTER_ARMTHUMB, label)
     print(f"firmware {len(raw)} B -> {len(comp)} B ({len(comp) / len(raw):.3f}), target {args.target}, label {label}")
     check_decodes(raw, comp, args.dict, args.lc, args.lp, args.pb, filters)
-    sig = ed25519_sign(seed, manifest)
-    pub = ed25519_public(seed)
-    if not ed25519_verify(pub, manifest, sig):
-        raise SystemExit("signature self-check failed")
     with open(args.out, "wb") as f:
-        f.write(manifest + sig + comp)
-    print(f"  signed with public key {pub.hex()}")
+        f.write(manifest + comp)
     print(f"wrote {args.out}")
 
 
@@ -695,16 +681,16 @@ def cmd_send(args):
 
     with open(args.image, "rb") as f:
         blob = f.read()
-    manifest, sig, comp = blob[:MANIFEST_SIZE], blob[MANIFEST_SIZE : MANIFEST_SIZE + SIG_SIZE], blob[MANIFEST_SIZE + SIG_SIZE :]
+    manifest, comp = blob[:MANIFEST_SIZE], blob[MANIFEST_SIZE:]
     m = parse_manifest(manifest)
     if len(comp) != m["comp_size"] or hashlib.sha256(comp).digest() != m["comp_sha256"]:
         raise SystemExit("image file is truncated or corrupt")
-    if args.pubkey and not ed25519_verify(bytes.fromhex(args.pubkey), manifest, sig):
-        raise SystemExit("signature does not match --pubkey")
+    observer = args.observer.lower()
+    prv = load_key(args.key, observer) if args.key else None
     size = len(comp)
     print(f"image {m['label']} for {m['target']}: {m['raw_size']} B firmware, {size} B to send")
 
-    base = f"{args.topic.rstrip('/')}/{args.observer.lower()}"
+    base = f"{args.topic.rstrip('/')}/{observer}"
     status_topic = f"{base}/fwupdate/status"
     client = MiniMqtt(args.host, args.port, args.user, password, f"observer-fwupdate-{os.getpid()}", args.tls)
     try:
@@ -737,6 +723,28 @@ def cmd_send(args):
                 if st.get("state") in states:
                     return st
 
+        def ask_key():
+            # Asked again every ASK_INTERVAL s, like begin below and for the same reason.
+            start = time.monotonic()
+            while True:
+                client.publish(f"{base}/commands", "get prv.key")
+                deadline = time.monotonic() + ASK_INTERVAL
+                while True:
+                    msg = client.poll(max(deadline - time.monotonic(), 0))
+                    if msg is None:
+                        break
+                    key = parse_prv_key(msg[1]) if msg[0] == f"{base}/ack" else None
+                    if key is not None and observer_id(key) == observer:
+                        return key
+                silent = time.monotonic() - start
+                if silent >= args.timeout:
+                    raise SystemExit(
+                        f"the observer did not give its key for {silent:.0f} s, giving up (--timeout). It is offline, "
+                        "--topic or --observer is wrong, it has no MQTT commands, or the broker ACL blocks them. "
+                        "The key can also be given with --key."
+                    )
+                print(f"  no answer from the observer for {silent:.0f} s, asking again...")
+
         def open_session(silent_since):
             # The observer answers the same signed manifest with the state of its
             # session, so begin both opens and resumes: "receiving" with the next
@@ -762,6 +770,13 @@ def cmd_send(args):
                         "Once it is back online, the same command resumes the transfer."
                     )
                 print(f"  no answer from the observer for {silent:.0f} s, asking again...")
+
+        if prv is None:
+            print("asking the observer for its key...")
+            prv = ask_key()
+        sig = ed25519_sign(prv, manifest)
+        if not ed25519_verify(ed25519_public(prv), manifest, sig):
+            raise SystemExit("signature self-check failed")
 
         st = open_session(time.monotonic())
         session = int(st["session"], 16)
@@ -854,7 +869,7 @@ def cmd_send(args):
 
 
 def cmd_selftest(args):
-    sk = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    sk = ed25519_expand(bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))
     pk = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
     sig = bytes.fromhex(
         "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
@@ -879,12 +894,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("keygen", help="create a signing key")
-    p.add_argument("keyfile")
-    p.set_defaults(func=cmd_keygen)
-
-    p = sub.add_parser("pack", help="compress, check and sign a firmware image")
-    p.add_argument("--key", required=True, help="signing key file from keygen")
+    p = sub.add_parser("pack", help="compress and check a firmware image")
     p.add_argument("--target", default=DEFAULT_TARGET, help="must match OBSERVER_FWUPDATE_TARGET of the observer build")
     p.add_argument("--label", default="", help="free text shown in the observer log (24 chars)")
     p.add_argument("--dict", type=int, default=DEFAULT_DICT)
@@ -895,7 +905,7 @@ def main():
     p.add_argument("out", help="output .fwu file")
     p.set_defaults(func=cmd_pack)
 
-    p = sub.add_parser("send", help="transfer a packed image to one observer")
+    p = sub.add_parser("send", help="sign a packed image for one observer and transfer it")
     p.add_argument("--host", required=True)
     p.add_argument("--port", type=int, default=1883)
     p.add_argument("--tls", action="store_true", help="TLS to the broker (the observer itself has no TLS)")
@@ -903,7 +913,7 @@ def main():
     p.add_argument("--password", help="default: environment variable OBSERVER_FWUPDATE_MQTT_PASSWORD")
     p.add_argument("--topic", required=True, help="observer topic prefix, e.g. meshcore/EU_868")
     p.add_argument("--observer", required=True, help="observer id as in its topics (8 hex digits)")
-    p.add_argument("--pubkey", help="check the image signature against this public key first")
+    p.add_argument("--key", help="file holding the observer's private key (default: ask the observer over MQTT)")
     p.add_argument("--window", type=int, default=4, help="chunks in flight")
     p.add_argument(
         "--timeout",

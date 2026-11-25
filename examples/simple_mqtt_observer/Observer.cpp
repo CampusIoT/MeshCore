@@ -4,6 +4,7 @@
 
 #include "Observer.h"
 
+#include "BrokerPolicy.h"
 #include "IPAddress.h"
 #include "Utils.h"
 
@@ -94,8 +95,10 @@ static void stripTrailingSlashes(char *s) {
   }
 }
 
+// No default broker: until one is set, here or with `mqttset host`, the observer
+// does not connect anywhere.
 #ifndef MQTT_HOST
-#define MQTT_HOST "test.mosquitto.org"
+#define MQTT_HOST ""
 #endif
 
 #ifndef MQTT_PORT
@@ -723,9 +726,26 @@ void Observer::getStatusMessage(bool online, char *out, size_t out_size) {
            name_escaped, pub_key_string, online ? "true" : "false");
 }
 
+const char *Observer::brokerRefusal() const {
+  if (config.mqttServer[0] == '\0') return "no broker configured";
+  if (brokerIsPublic(config.mqttServer)) return "public broker refused";
+  return NULL;
+}
+
 bool Observer::connectMQTT() {
   if (isConnected()) {
     return true;
+  }
+
+  // Checked at every attempt, not only in `mqttset host`: the host may also come
+  // from the build or from a configuration saved by an older firmware.
+  const char *refusal = brokerRefusal();
+  if (refusal != NULL) {
+    if (last_logged_mqtt_state != MQTT_STATE_REFUSED) {
+      Serial.printf("[ERR] MQTT: %s, set a private one with: mqttset host <hostname>\n", refusal);
+      last_logged_mqtt_state = MQTT_STATE_REFUSED;
+    }
+    return false;
   }
 
   // Prepare last will message for topic <prefix>/<datarate>/<8lsb>/interruption
@@ -766,7 +786,8 @@ bool Observer::connectMQTT() {
     // all of them at once. Including the observer id scopes each node to its
     // own topic, and lets broker ACLs grant publish rights per node.
     //
-    // This remains a remote CLI: whoever can publish here controls this node.
+    // This remains a remote CLI: whoever can publish here controls this node,
+    // and can read its private key (`get prv.key`), which signs its firmware updates.
     // Restrict it with broker ACLs, or build without ENABLE_COMMANDS for a
     // strictly read-only observer.
     //
@@ -794,7 +815,7 @@ bool Observer::connectMQTT() {
       }
       Serial.println("[INFO] FWUPDATE: listening on <topic>/<id>/fwupdate/{begin,chunk,commit,apply,abort}");
     } else {
-      Serial.println("[INFO] FWUPDATE: disabled on a public or anonymous broker");
+      Serial.println("[INFO] FWUPDATE: disabled, no broker account set");
     }
 #endif
 
@@ -828,7 +849,7 @@ bool Observer::handleFwUpdateMessage(const char *topic, const uint8_t *payload, 
   // The reply is built before publishing: topic and payload live in
   // PubSubClient's buffer, which publish() reuses.
   char reply[160];
-  FwUpdate::Action action = fwupdate.handle(topic + plen, payload, length, getRNG(), reply, sizeof(reply));
+  FwUpdate::Action action = fwupdate.handle(topic + plen, payload, length, self_id, getRNG(), reply, sizeof(reply));
   if (action == FwUpdate::FWU_IGNORED) return true;
 
   char status_topic[128];
@@ -994,7 +1015,8 @@ void Observer::handleCommand(uint32_t sender_timestamp, char *command, char *rep
     snprintf(reply, 160,
              "mqtt host=%.36s:%u topic=%.24s auth=%s conn=%s state=%d q=%u/%u puberr=%lu qdrop=%lu",
              config.mqttServer, config.serverPort, config.topic,
-             strlen(config.username) > 0 ? "yes" : "no", isConnected() ? "up" : "down",
+             strlen(config.username) > 0 ? "yes" : "no",
+             isConnected() ? "up" : (brokerRefusal() != NULL ? "refused" : "down"),
              mqttClient.state(), (unsigned)_q_count, (unsigned)OBSERVER_QUEUE_LEN,
              (unsigned long)n_publish_errors, (unsigned long)n_queue_drops);
     return;
@@ -1002,6 +1024,10 @@ void Observer::handleCommand(uint32_t sender_timestamp, char *command, char *rep
   if ((arg = matchCmd(command, "mqttset host")) != NULL) {
     if (*arg == '\0') {
       snprintf(reply, 160, "ERR usage: mqttset host <hostname>");
+      return;
+    }
+    if (brokerIsPublic(arg)) {
+      snprintf(reply, 160, "ERR public broker refused");
       return;
     }
     copyArg(config.mqttServer, sizeof(config.mqttServer), arg);

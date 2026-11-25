@@ -460,8 +460,10 @@
           <code>ADMIN_PASSWORD</code> ne protège que le chemin d'administration radio,
           pas le port 23 ni le topic <code>/commands</code>. Quiconque atteint le réseau
           du nœud, ou peut publier sur ce topic, dispose de la console complète —
-          <code>erase</code> et <code>set radio</code> compris. À cloisonner par ACL de
-          broker et par segmentation réseau avant tout déploiement.
+          <code>erase</code>, <code>set radio</code> et <code>get prv.key</code> compris.
+          La clé privée signe aussi les mises à jour de firmware par MQTT : l'accès à la
+          console donne accès à tout. À cloisonner par ACL de broker et par segmentation
+          réseau avant tout déploiement.
         </p>
       </div>
 
@@ -494,7 +496,7 @@
             </tr>
             <tr>
               <td class="c">mqttset host &lt;hôte&gt;</td>
-              <td class="d">Adresse du broker. Une IP littérale court-circuite le DNS.</td>
+              <td class="d">Adresse du broker. Une IP littérale court-circuite le DNS. Les brokers publics connus (<code>test.mosquitto.org</code>, HiveMQ, EMQX…) sont refusés.</td>
             </tr>
             <tr>
               <td class="c">mqttset port &lt;port&gt;</td>
@@ -558,7 +560,8 @@
         </table>
       </div>
       <p style="margin-top:16px">
-        Un état d'échec identique n'est journalisé qu'une fois, et les tentatives suivent
+        <code>conn=refused</code> dans <code>mqttget</code> : aucun broker configuré, ou broker public ; aucune
+        connexion n'est tentée. Un état d'échec identique n'est journalisé qu'une fois, et les tentatives suivent
         un backoff de 5 s à 60 s. Pour l'état en direct à tout moment :
         <code>mqttget</code>.
       </p>
@@ -767,7 +770,7 @@
             <tr><td class="c">get lon<br>set lon &lt;degrés&gt;</td><td class="d">Longitude annoncée dans les adverts.</td><td class="d">0</td></tr>
             <tr><td class="c">get owner.info<br>set owner.info &lt;texte&gt;</td><td class="d">Texte libre d'identification de l'exploitant.</td><td class="d">vide</td></tr>
             <tr><td class="c">get public.key</td><td class="d">Clé publique du nœud.</td><td class="d">—</td></tr>
-            <tr><td class="c">get prv.key <span class="tag tag-local">local</span></td><td class="d">Clé privée, 64 caractères hex.</td><td class="d">—</td></tr>
+            <tr><td class="c">get prv.key <span class="tag tag-local">local</span></td><td class="d">Clé privée, 128 caractères hex. Signe aussi les mises à jour de firmware par MQTT.</td><td class="d">—</td></tr>
             <tr><td class="c">set prv.key &lt;hex&gt; <span class="tag tag-local">local</span></td><td class="d">Remplace l'identité du nœud. Change son identifiant sur le mesh <em>et</em> ses topics MQTT.</td><td class="d">—</td></tr>
             <tr><td class="c">password &lt;nouveau&gt;</td><td class="d">Mot de passe d'administration radio. Sans effet sur telnet et MQTT.</td><td class="d">défini au build</td></tr>
             <tr><td class="c">get guest.password<br>set guest.password &lt;mdp&gt;</td><td class="d">Mot de passe invité. Sans objet pour un répéteur.</td><td class="d">vide</td></tr>
@@ -930,7 +933,7 @@
             <tr><td class="c">MESH_DEBUG=1</td><td class="d">Internes du mesh en verbeux.</td></tr>
             <tr><td class="c">OBSERVER_DEBUG_LOGGING=1</td><td class="d">Trace de chaque charge utile publiée. Coûteux dans la boucle principale.</td></tr>
             <tr><td class="c">ENABLE_COMMANDS</td><td class="d">Console distante par MQTT. À retirer pour un observer strictement en lecture.</td></tr>
-            <tr><td class="c">MQTT_HOST<br>MQTT_PORT<br>MQTT_TOPIC</td><td class="d">Broker et préfixe de topic par défaut — <strong>écrasés par la config persistée</strong> dès le premier <code>mqttset</code>.</td></tr>
+            <tr><td class="c">MQTT_HOST<br>MQTT_PORT<br>MQTT_TOPIC</td><td class="d">Broker et préfixe de topic par défaut — <strong>écrasés par la config persistée</strong> dès le premier <code>mqttset</code>. Sans <code>MQTT_HOST</code>, pas de broker par défaut : l'observer ne se connecte nulle part. Les brokers publics connus sont refusés.</td></tr>
             <tr><td class="c">MQTT_RECONNECT_MIN_MS<br>MQTT_RECONNECT_MAX_MS</td><td class="d">Bornes du backoff de reconnexion, 5 s et 60 s par défaut.</td></tr>
             <tr><td class="c">OBSERVER_QUEUE_LEN</td><td class="d">Profondeur de la file de publication différée, 8 emplacements. Couvre 10 à 15 s de coupure du broker ; au-delà, les plus anciens échantillons sont abandonnés et <code>qdrop</code> monte.</td></tr>
             <tr><td class="c">MAX_NEIGHBOURS</td><td class="d">Taille de la table de voisins, 100 sur ce build, environ 44 octets par entrée.</td></tr>

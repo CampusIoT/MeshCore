@@ -5,25 +5,19 @@ Python 3.8 or later, nothing to install. Run the commands from the repository
 root. FWU stands for examples/simple_mqtt_observer/observer_fwupdate.py.
 Every command has its own help: python FWU send --help
 
-Never over a public broker: the script and the observer both refuse the known
-public brokers and anonymous, guest or public users. There is no override.
+Never over a public broker: the observer does not connect to the known public
+brokers at all, and takes no update from an anonymous, guest or public user. The
+script refuses both too. There is no override.
+
+An image is signed with the private key of the observer it is sent to. Whoever can
+publish on the observer's command topic can read that key, and so can update its
+firmware: the broker account and its ACL are the protection.
 
 
-1. ONCE: KEY, FIRST FLASH, BROKER
----------------------------------
+1. ONCE: FIRST FLASH, BROKER
+----------------------------
 
-Create the signing key, outside any git checkout (the script refuses one):
-
-    python FWU keygen D:\keys\observer_fwupdate.key
-
-It prints the public key. Keep the key file private and backed up: without it,
-an observer can only be updated over USB. An existing file is never overwritten.
-
-Build and flash the fwupdate firmware over USB, with the public key in the
-environment:
-
-    PowerShell   $env:OBSERVER_FWUPDATE_PUBKEY = "<public key>"
-    sh           export OBSERVER_FWUPDATE_PUBKEY=<public key>
+Build and flash the fwupdate firmware over USB:
 
     pio run -e RAK_4631_observer_ethernet_fwupdate -t upload --upload-port <port>
 
@@ -49,17 +43,16 @@ If the broker has ACLs, under <topic>/<id>/:
 2. EACH UPDATE
 --------------
 
-Build the new firmware with the SAME public key in the environment. The key in
-the running firmware checks this update, the key in the new one checks the next.
+Build the new firmware:
 
     pio run -e RAK_4631_observer_ethernet_fwupdate
 
-Pack and sign it:
+Pack it. The same packed image serves for every observer:
 
-    python FWU pack --key D:\keys\observer_fwupdate.key --label v1.18-obs3 .pio/build/RAK_4631_observer_ethernet_fwupdate/firmware.zip obs3.fwu
+    python FWU pack --label v1.18-obs3 .pio/build/RAK_4631_observer_ethernet_fwupdate/firmware.zip obs3.fwu
 
 The label is free text for the observer log, cut at 24 characters (default: the
-UTC date and time). pack decodes the image back before signing it, and refuses a
+UTC date and time). pack decodes the image back to check it, and refuses a
 firmware without a fwupdate receiver.
 
 Put the broker credentials in the environment rather than on the command line,
@@ -71,6 +64,12 @@ which the shell keeps in its history:
 Send it:
 
     python FWU send --host <broker> --port <port> --topic meshcore/EU_868 --observer <id> obs3.fwu
+
+send first asks the observer for its private key (the "get prv.key" command), signs
+the image with it, and writes the key nowhere. The key crosses the network in clear
+(with --tls, only between the observer and the broker). To avoid that, read it once
+over USB with "get prv.key", save the answer in a file outside any git checkout, and
+add --key <file>. send refuses a key that is not the one of --observer.
 
 The observer keeps running during the transfer, checks the whole image, then
 rewrites its flash (about 15 s) and reboots. send waits for it to come back
@@ -87,7 +86,7 @@ online and prints its version.
     --no-apply            stop once the image is verified. Run the same command
                           without it to apply; a reboot in between means sending
                           the image again.
-    --pubkey <hex>        check the image signature before sending anything
+    --key <file>          the observer's private key, instead of asking for it
     --timeout <s>         give up after this long without an answer (default 60).
                           The observer is asked again every 5 s meanwhile.
     --reboot-timeout <s>  how long to wait for the reboot (default 240)
@@ -113,9 +112,15 @@ refusing to send firmware
     Public broker, or anonymous credentials.
 no answer from the observer for N s, giving up
     Observer offline, wrong --topic or --observer, firmware without fwupdate, or
-    an observer that refuses its own broker ("FWUPDATE: disabled" in its log).
+    an observer without a broker account ("FWUPDATE: disabled" in its log).
+the observer did not give its key
+    Observer offline, wrong --topic or --observer, firmware built without
+    ENABLE_COMMANDS, or a broker ACL that blocks commands or ack. Use --key.
+this is the key of observer ...
+    The --key file is the key of another observer.
 bad signature
-    Image signed with another key than the one built into the observer.
+    The observer runs an older fwupdate firmware, which checks images with a key
+    built into it: flash it over USB.
 image built for another target
     --target of pack differs from OBSERVER_FWUPDATE_TARGET of the build.
 image too large: N B short
@@ -129,8 +134,7 @@ refusing to pack: the firmware does not contain the manifest magic
 observer did not come back online within N s
     Give it a few minutes. If it stays away, flash it over USB.
 
-An older image signed with the same key is accepted: check the label before
-sending.
+An older image is accepted: check the label before sending.
 
 
 5. CHECKING THE SCRIPT
