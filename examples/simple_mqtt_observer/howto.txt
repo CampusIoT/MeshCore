@@ -1,0 +1,142 @@
+observer_fwupdate.py - update an observer's firmware through its MQTT broker
+=============================================================================
+
+Python 3.8 or later, nothing to install. Run the commands from the repository
+root. FWU stands for examples/simple_mqtt_observer/observer_fwupdate.py.
+Every command has its own help: python FWU send --help
+
+Never over a public broker: the script and the observer both refuse the known
+public brokers and anonymous, guest or public users. There is no override.
+
+
+1. ONCE: KEY, FIRST FLASH, BROKER
+---------------------------------
+
+Create the signing key, outside any git checkout (the script refuses one):
+
+    python FWU keygen D:\keys\observer_fwupdate.key
+
+It prints the public key. Keep the key file private and backed up: without it,
+an observer can only be updated over USB. An existing file is never overwritten.
+
+Build and flash the fwupdate firmware over USB, with the public key in the
+environment:
+
+    PowerShell   $env:OBSERVER_FWUPDATE_PUBKEY = "<public key>"
+    sh           export OBSERVER_FWUPDATE_PUBKEY=<public key>
+
+    pio run -e RAK_4631_observer_ethernet_fwupdate -t upload --upload-port <port>
+
+On the observer console, point it at a private broker, with credentials:
+
+    mqttset host <broker>
+    mqttset port <port>
+    mqttset user <user>
+    mqttset pass <password>
+    mqttset topic meshcore/EU_868
+
+The serial log then says "FWUPDATE: listening". It also shows the observer id,
+the 8 hex digits in "MQTT: Subscribed to: <topic>/<id>/commands".
+
+If the broker has ACLs, under <topic>/<id>/:
+
+    sender     publishes  fwupdate/begin, chunk, commit, apply; commands
+               subscribes fwupdate/status, interruption, ack
+    observer   publishes  fwupdate/status and its usual topics
+               subscribes fwupdate/begin, chunk, commit, apply, abort; commands
+
+
+2. EACH UPDATE
+--------------
+
+Build the new firmware with the SAME public key in the environment. The key in
+the running firmware checks this update, the key in the new one checks the next.
+
+    pio run -e RAK_4631_observer_ethernet_fwupdate
+
+Pack and sign it:
+
+    python FWU pack --key D:\keys\observer_fwupdate.key --label v1.18-obs3 .pio/build/RAK_4631_observer_ethernet_fwupdate/firmware.zip obs3.fwu
+
+The label is free text for the observer log, cut at 24 characters (default: the
+UTC date and time). pack decodes the image back before signing it, and refuses a
+firmware without a fwupdate receiver.
+
+Put the broker credentials in the environment rather than on the command line,
+which the shell keeps in its history:
+
+    OBSERVER_FWUPDATE_MQTT_USER
+    OBSERVER_FWUPDATE_MQTT_PASSWORD
+
+Send it:
+
+    python FWU send --host <broker> --port <port> --topic meshcore/EU_868 --observer <id> obs3.fwu
+
+The observer keeps running during the transfer, checks the whole image, then
+rewrites its flash (about 15 s) and reboots. send waits for it to come back
+online and prints its version.
+
+    DO NOT CUT THE POWER ONCE SEND HAS PRINTED "verified" (unless --no-apply):
+    the rewrite starts right after. The observer would stay in DFU mode and
+    need a visit. Before that, a power cut only restarts the transfer.
+
+
+3. OPTIONS OF SEND
+------------------
+
+    --no-apply            stop once the image is verified. Run the same command
+                          without it to apply; a reboot in between means sending
+                          the image again.
+    --pubkey <hex>        check the image signature before sending anything
+    --timeout <s>         give up after this long without an answer (default 60).
+                          The observer is asked again every 5 s meanwhile.
+    --reboot-timeout <s>  how long to wait for the reboot (default 240)
+    --window <n>          chunks in flight (default 4)
+    --tls                 TLS between this script and the broker. The observer
+                          itself has no TLS: its password travels in clear.
+    --port <n>            broker port (default 1883)
+    --user, --password    instead of the environment variables
+
+
+4. WHEN IT STOPS
+----------------
+
+If the observer loses the network, send resumes by itself as long as it comes
+back within --timeout. Past that, or if this computer was cut off, run the same
+command again: it carries on from where the observer stopped.
+
+broker refused the connection ... code 5
+    Wrong user or password, or this user may not connect.
+broker refused the subscription to ...
+    The broker ACL does not let this user read that topic.
+refusing to send firmware
+    Public broker, or anonymous credentials.
+no answer from the observer for N s, giving up
+    Observer offline, wrong --topic or --observer, firmware without fwupdate, or
+    an observer that refuses its own broker ("FWUPDATE: disabled" in its log).
+bad signature
+    Image signed with another key than the one built into the observer.
+image built for another target
+    --target of pack differs from OBSERVER_FWUPDATE_TARGET of the build.
+image too large: N B short
+    Not enough free flash for the packed copy next to both firmwares.
+unknown manifest version
+    The observer expects another image format: flash it over USB.
+SoftDevice enabled (BLE OTA started?), reboot first
+    "start ota" was run on the observer: reboot it, then send again.
+refusing to pack: the firmware does not contain the manifest magic
+    Not a RAK_4631_observer_ethernet_fwupdate build.
+observer did not come back online within N s
+    Give it a few minutes. If it stays away, flash it over USB.
+
+An older image signed with the same key is accepted: check the label before
+sending.
+
+
+5. CHECKING THE SCRIPT
+----------------------
+
+    python FWU selftest
+    python FWU selftest --firmware .pio/build/RAK_4631_observer_ethernet_fwupdate/firmware.zip
+
+Runs the signature and compression checks. Nothing is sent.
