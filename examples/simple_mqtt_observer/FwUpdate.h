@@ -14,6 +14,7 @@
 
 #include "LzmaDecoder.h"
 
+#include <Identity.h>
 #include <Utils.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -22,8 +23,8 @@
 #define FWU_SIG_SIZE 64
 #define FWU_CHUNK_MAX 1024
 
-// False for the public brokers this firmware knows of and for anonymous or
-// guest credentials. The sender script applies the same list on its side.
+// False for a public broker and for anonymous or guest credentials (BrokerPolicy.h).
+// The sender script applies the same rule on its side.
 bool fwuBrokerAllowed(const char *host, const char *user);
 
 class FwUpdate {
@@ -37,9 +38,11 @@ public:
   FwUpdate();
 
   // `name` is the last topic level (begin, chunk, commit, apply, abort).
+  // `signer` is the observer's own identity: an image must be signed with its
+  // private key, so it is only good for that observer.
   // Writes a JSON status into `reply` whenever the result is not FWU_IGNORED.
-  Action handle(const char *name, const uint8_t *payload, unsigned int len, mesh::RNG *rng, char *reply,
-                size_t reply_size);
+  Action handle(const char *name, const uint8_t *payload, unsigned int len, const mesh::Identity &signer,
+                mesh::RNG *rng, char *reply, size_t reply_size);
 
   // Rewrites the application from the verified staged image and resets. Only
   // after handle() returned FWU_REPLY_THEN_APPLY. Never returns.
@@ -67,7 +70,8 @@ private:
   uint32_t staging;     // flash address of the staged compressed image
   uint32_t erased_upto; // staging pages below this address are erased for this session
 
-  Action onBegin(const uint8_t *payload, unsigned int len, mesh::RNG *rng, char *reply, size_t n);
+  Action onBegin(const uint8_t *payload, unsigned int len, const mesh::Identity &signer, mesh::RNG *rng, char *reply,
+                 size_t n);
   Action onChunk(const uint8_t *payload, unsigned int len, char *reply, size_t n);
   Action onCommit(const uint8_t *payload, unsigned int len, char *reply, size_t n);
   Action onApply(const uint8_t *payload, unsigned int len, char *reply, size_t n);

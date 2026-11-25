@@ -49,6 +49,9 @@
 #define MQTT_RECONNECT_MAX_MS 60000
 #endif
 
+// Value of last_logged_mqtt_state outside PubSubClient's own range (-4 to 5).
+#define MQTT_STATE_REFUSED (-100)
+
 // PubSubClient's socket timeout, in seconds: how long it waits for each missing
 // byte of a packet it has started to read, and for the CONNACK. loop() is frozen
 // meanwhile, radio and cable check included. It used to be 10 s; on a healthy
@@ -125,7 +128,8 @@ class Observer : public MyMesh {
 
   // Last connection-failure state already printed, so an unchanged failure is
   // reported once rather than on every retry. Seeded to MQTT_CONNECTED so the
-  // first real failure always prints.
+  // first real failure always prints. MQTT_STATE_REFUSED when the broker itself
+  // is refused and no connection is attempted.
   int last_logged_mqtt_state;
 
   bool ntp_done;
@@ -225,6 +229,8 @@ private:
 
   inline bool isConnected() { return mqttClient.connected(); }
   bool connectMQTT();
+  // Why the configured broker must not be used, or NULL when it may.
+  const char *brokerRefusal() const;
 
 
   // Query an NTP server over UDP and bring the RTC in line with a validated reply. Called automatically once

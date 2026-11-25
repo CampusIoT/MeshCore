@@ -1,5 +1,7 @@
 #include "FwUpdate.h"
 
+#include "BrokerPolicy.h"
+
 #if defined(OBSERVER_FWUPDATE) && OBSERVER_FWUPDATE
 
 #if !defined(NRF52_PLATFORM)
@@ -7,20 +9,11 @@
 #endif
 
 #include <Arduino.h>
-#include <Identity.h>
 #include <SHA256.h>
-#include <ctype.h>
 #include <nrf_sdm.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifndef OBSERVER_FWUPDATE_PUBKEY
-#error "OBSERVER_FWUPDATE needs OBSERVER_FWUPDATE_PUBKEY: the public key printed by `observer_fwupdate.py keygen`"
-#endif
-static_assert(sizeof(OBSERVER_FWUPDATE_PUBKEY) == 65,
-              "OBSERVER_FWUPDATE_PUBKEY must be 64 hex characters: set the environment variable "
-              "OBSERVER_FWUPDATE_PUBKEY before building the fwupdate env");
 
 #ifndef OBSERVER_FWUPDATE_TARGET
 #define OBSERVER_FWUPDATE_TARGET "RAK4631-observer-eth"
@@ -33,7 +26,9 @@ static_assert(sizeof(OBSERVER_FWUPDATE_PUBKEY) == 65,
 #define FWU_DICT_MIN 4096u
 #define FWU_DICT_MAX 65536u
 
-static const uint8_t FWU_MAGIC[8] = {'M', 'C', 'F', 'W', 'U', 1, 0, 0};
+// Version 2: signed with the observer's own key. Version 1 images were signed with
+// a key built into the firmware.
+static const uint8_t FWU_MAGIC[8] = {'M', 'C', 'F', 'W', 'U', 2, 0, 0};
 
 extern "C" {
 extern uint32_t __etext;
@@ -42,35 +37,8 @@ extern uint32_t __data_end__;
 extern uint32_t __isr_vector[];
 }
 
-static const char *const PUBLIC_BROKERS[] = {
-    "test.mosquitto.org",      "broker.hivemq.com",       "broker.mqttdashboard.com", "broker.emqx.io",
-    "mqtt.eclipseprojects.io", "iot.eclipse.org",         "public.mqtthq.com",        "public.cloud.shiftr.io",
-    "broker.mqtt.cool",        "test.mosca.io",           "mqtt.fluux.io",
-};
-static const char *const ANONYMOUS_USERS[] = {"", "guest", "public", "anonymous"};
-
-static void normalise(char *dst, size_t dst_size, const char *src) {
-  while (*src == ' ') src++;
-  size_t n = 0;
-  while (src[n] && n < dst_size - 1) {
-    dst[n] = (char)tolower((unsigned char)src[n]);
-    n++;
-  }
-  while (n > 0 && (dst[n - 1] == '.' || dst[n - 1] == ' ')) n--;
-  dst[n] = '\0';
-}
-
 bool fwuBrokerAllowed(const char *host, const char *user) {
-  char h[128], u[64];
-  normalise(h, sizeof(h), host);
-  normalise(u, sizeof(u), user);
-  for (size_t i = 0; i < sizeof(PUBLIC_BROKERS) / sizeof(PUBLIC_BROKERS[0]); i++) {
-    if (strcmp(h, PUBLIC_BROKERS[i]) == 0) return false;
-  }
-  for (size_t i = 0; i < sizeof(ANONYMOUS_USERS) / sizeof(ANONYMOUS_USERS[0]); i++) {
-    if (strcmp(u, ANONYMOUS_USERS[i]) == 0) return false;
-  }
-  return true;
+  return !brokerIsPublic(host) && !brokerUserIsAnonymous(user);
 }
 
 // --- Flash access, from RAM -------------------------------------------------------------
@@ -214,8 +182,9 @@ bool FwUpdate::stagedHashMatches() const {
 }
 
 FwUpdate::Action FwUpdate::handle(const char *name, const uint8_t *payload, unsigned int len,
-                                        mesh::RNG *rng, char *reply, size_t reply_size) {
-  if (strcmp(name, "begin") == 0) return onBegin(payload, len, rng, reply, reply_size);
+                                        const mesh::Identity &signer, mesh::RNG *rng, char *reply,
+                                        size_t reply_size) {
+  if (strcmp(name, "begin") == 0) return onBegin(payload, len, signer, rng, reply, reply_size);
   if (strcmp(name, "chunk") == 0) return onChunk(payload, len, reply, reply_size);
   if (strcmp(name, "commit") == 0) return onCommit(payload, len, reply, reply_size);
   if (strcmp(name, "apply") == 0) return onApply(payload, len, reply, reply_size);
@@ -227,8 +196,8 @@ FwUpdate::Action FwUpdate::handle(const char *name, const uint8_t *payload, unsi
   return FWU_IGNORED;
 }
 
-FwUpdate::Action FwUpdate::onBegin(const uint8_t *payload, unsigned int len, mesh::RNG *rng, char *reply,
-                                         size_t n) {
+FwUpdate::Action FwUpdate::onBegin(const uint8_t *payload, unsigned int len, const mesh::Identity &signer,
+                                         mesh::RNG *rng, char *reply, size_t n) {
   if (len != sizeof(signed_manifest)) return error(reply, n, "bad manifest size");
 
   // Same signed manifest while receiving: the sender reconnected, resume.
@@ -237,9 +206,6 @@ FwUpdate::Action FwUpdate::onBegin(const uint8_t *payload, unsigned int len, mes
     return status(reply, n, state == VERIFIED ? "verified" : "receiving");
   }
 
-  uint8_t pub[32];
-  if (!mesh::Utils::fromHex(pub, sizeof(pub), OBSERVER_FWUPDATE_PUBKEY)) return error(reply, n, "bad built-in key");
-  mesh::Identity signer(pub);
   if (!signer.verify(payload + FWU_MANIFEST_SIZE, payload, FWU_MANIFEST_SIZE)) {
     return error(reply, n, "bad signature");
   }
