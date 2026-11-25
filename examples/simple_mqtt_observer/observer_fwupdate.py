@@ -528,12 +528,16 @@ CONNACK_REASONS = {
 
 
 class MiniMqtt:
-    def __init__(self, host, port, user, password, client_id, use_tls=False, keepalive=60):
+    def __init__(self, host, port, user, password, client_id, use_tls=False, verify=True, keepalive=60):
         self.keepalive = keepalive
         try:
             sock = socket.create_connection((host, port), timeout=15)
             if use_tls:
-                sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+                context = ssl.create_default_context()
+                if not verify:
+                    context.check_hostname = False  # first: CERT_NONE is refused while it is on
+                    context.verify_mode = ssl.CERT_NONE
+                sock = context.wrap_socket(sock, server_hostname=host)
         except OSError as e:
             raise MqttError(f"cannot connect to {host}:{port}: {e}") from None
         self.sock = sock
@@ -692,7 +696,17 @@ def cmd_send(args):
 
     base = f"{args.topic.rstrip('/')}/{observer}"
     status_topic = f"{base}/fwupdate/status"
-    client = MiniMqtt(args.host, args.port, args.user, password, f"observer-fwupdate-{os.getpid()}", args.tls)
+    if args.tls_no_verify:
+        print("warning: the broker's certificate is not checked")
+    client = MiniMqtt(
+        args.host,
+        args.port,
+        args.user,
+        password,
+        f"observer-fwupdate-{os.getpid()}",
+        use_tls=args.tls or args.tls_no_verify,
+        verify=not args.tls_no_verify,
+    )
     try:
         client.subscribe(status_topic)
         client.subscribe(f"{base}/interruption")
@@ -909,6 +923,12 @@ def main():
     p.add_argument("--host", required=True)
     p.add_argument("--port", type=int, default=1883)
     p.add_argument("--tls", action="store_true", help="TLS to the broker (the observer itself has no TLS)")
+    p.add_argument(
+        "--tls-no-verify",
+        action="store_true",
+        help="TLS without checking the broker's certificate (expired, private CA...): whoever can intercept "
+        "the connection gets the broker password, and the observer's private key without --key",
+    )
     p.add_argument("--user", help="default: environment variable OBSERVER_FWUPDATE_MQTT_USER")
     p.add_argument("--password", help="default: environment variable OBSERVER_FWUPDATE_MQTT_PASSWORD")
     p.add_argument("--topic", required=True, help="observer topic prefix, e.g. meshcore/EU_868")

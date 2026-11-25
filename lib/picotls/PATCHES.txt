@@ -1,0 +1,17 @@
+picotls.c and picotls.h come from https://github.com/h2o/picotls at commit
+e999a3d9980843905b6c3b0f519c8a59fa45efdb (2026-11-17). picotls.h is unchanged.
+
+picotls.c is changed under PTLS_CLIENT_ONLY (set in library.json), for size only:
+  - no server side: handle_input() and ptls_handshake() no longer reach it, so the
+    linker drops it (-15 KB);
+  - no ECH, no PSK, no session ticket, no handshake properties on the client side:
+    CLIENT_USES_ECH() and CLIENT_USES_PSK() are 0, `properties` is NULL in
+    send_client_hello(), the ECH retry configs of the server are not parsed (-5 KB).
+With PTLS_CLIENT_ONLY at 0 the file behaves as upstream's.
+
+shim/ stands for the POSIX headers picotls.c includes for its logging (compiled out with
+PTLS_HAVE_LOG=0), stubs.c for the two functions it links against and never reaches.
+
+To update: copy the two files again, reapply the PTLS_CLIENT_ONLY blocks, and check that
+TlsClient.cpp still sets every ptls_context_t field new_instance() asserts on (asserts are
+off in the firmware, NDEBUG).

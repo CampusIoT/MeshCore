@@ -93,6 +93,10 @@ online and prints its version.
     --window <n>          chunks in flight (default 4)
     --tls                 TLS between this script and the broker. The observer
                           itself has no TLS: its password travels in clear.
+    --tls-no-verify       the same without checking the broker's certificate, when
+                          it has expired for instance. Whoever can intercept the
+                          connection gets the broker password, and without --key
+                          the observer's private key.
     --port <n>            broker port (default 1883)
     --user, --password    instead of the environment variables
 
