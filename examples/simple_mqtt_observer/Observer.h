@@ -13,6 +13,10 @@
 
 #include "FwUpdate.h"
 
+#if defined(OBSERVER_TLS) && OBSERVER_TLS
+#include "TlsClient.h"
+#endif
+
 // Depth of the deferred publish ring (see Sample below), shared by received and
 // transmitted packets. Each slot costs sizeof(Sample) (~276 B). 8 slots covers roughly 10-15 s of broker outage at
 // SF8/BW62.5 max-packet rates; beyond that the oldest samples are dropped, which
@@ -25,8 +29,8 @@
 //   fixed header (<=5) + 2-byte topic length + topic (<=128) + payload.
 // Payload worst case is a 255-byte packet: 510 hex chars, plus the 32-char pub
 // key, a 31-char node name, timestamp (with milliseconds)/rssi/snr/length/
-// direction and JSON punctuation - about 740 B. The W5100S socket TX buffer is 2048 B (SSIZE), so waiting for
-// this much free space is satisfiable rather than a deadlock.
+// direction and JSON punctuation - about 740 B. Over TLS, 22 bytes of record more. The W5100S socket TX buffer is
+// 2048 B (SSIZE), so waiting for this much free space is satisfiable rather than a deadlock.
 #ifndef OBSERVER_MAX_WIRE_LEN
 #define OBSERVER_MAX_WIRE_LEN 1024
 #endif
@@ -56,7 +60,7 @@
 // byte of a packet it has started to read, and for the CONNACK. loop() is frozen
 // meanwhile, radio and cable check included. It used to be 10 s; on a healthy
 // link the bytes of one packet arrive within milliseconds and the CONNACK within
-// a round trip, and this observer has no TLS handshake to wait for.
+// a round trip. The TLS handshake has its own bound, TLS_HANDSHAKE_TIMEOUT_MS.
 #ifndef MQTT_SOCKET_TIMEOUT_S
 #define MQTT_SOCKET_TIMEOUT_S 3
 #endif
@@ -93,11 +97,16 @@ struct MQTTConfig { // TODO : refactor for ObserverConfig
   char password[64];
 
   char topic[64];
+
+  bool useTLS; // only acted upon in a build with OBSERVER_TLS
 };
 
 class Observer : public MyMesh {
   FILESYSTEM *fs;
   EthernetClient ethClient;
+#if defined(OBSERVER_TLS) && OBSERVER_TLS
+  TlsClient tlsClient; // over ethClient
+#endif
   PubSubClient mqttClient;
   unsigned long last_reconnect_attempt;
   unsigned long last_ntp_attempt;
@@ -228,6 +237,15 @@ private:
   void handleMQTTMessage(char *topic, uint8_t *payload, unsigned int length);
 
   inline bool isConnected() { return mqttClient.connected(); }
+
+  // What MQTT runs over: ethClient, or TLS on top of it.
+  Client &netClient() {
+#if defined(OBSERVER_TLS) && OBSERVER_TLS
+    if (config.useTLS) return tlsClient;
+#endif
+    return ethClient;
+  }
+
   bool connectMQTT();
   // Why the configured broker must not be used, or NULL when it may.
   const char *brokerRefusal() const;

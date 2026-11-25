@@ -118,6 +118,11 @@ static void stripTrailingSlashes(char *s) {
 #define MQTT_TOPIC "meshcore/EU_868"
 #endif
 
+// MQTT over TLS by default, in a build with OBSERVER_TLS. Set at runtime with `mqttset tls on|off`.
+#ifndef MQTT_TLS
+#define MQTT_TLS 0
+#endif
+
 // TODO rename /observer_conf
 #ifndef CONFIG_FILE
 #define CONFIG_FILE "/observer_conf"
@@ -190,7 +195,12 @@ static uint32_t readBE32(const uint8_t *p) {
 
 Observer::Observer(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondClock &ms, mesh::RNG &rng,
                    mesh::RTCClock &rtc, mesh::MeshTables &tables)
-    : MyMesh(board, radio, ms, rng, rtc, tables) {
+    : MyMesh(board, radio, ms, rng, rtc, tables)
+#if defined(OBSERVER_TLS) && OBSERVER_TLS
+      ,
+      tlsClient(ethClient)
+#endif
+{
 
   memset(&config, 0, sizeof(config));
   last_reconnect_attempt = 0;
@@ -222,15 +232,10 @@ Observer::Observer(mesh::MainBoard &board, mesh::Radio &radio, mesh::Millisecond
   config.serverPort = MQTT_PORT;
   snprintf(config.topic, sizeof(config.topic), "%s", MQTT_TOPIC);
   stripTrailingSlashes(config.topic);
+  config.useTLS = MQTT_TLS;
 
   // Username/password are left empty by default (anonymous connect). Set them at
   // runtime with `mqttset user` / `mqttset pass`.
-
-  // config.useTLS = false;
-  //  Should be true most of the time
-  //  bool insecureTLS;      // Allow TLS without certificate validation (setInsecure)
-  //  bool useCustomCA;  // Use a user-provided CA certificate
-  //  char caCert[2048]; // PEM-encoded CA certificate (optional)
 }
 
 void Observer::begin(FILESYSTEM *fs) {
@@ -251,7 +256,7 @@ void Observer::begin(FILESYSTEM *fs) {
   //
   // setServer() stores the pointer without copying, which is safe here:
   // config.mqttServer is a member array and outlives the client.
-  mqttClient.setClient(ethClient);
+  mqttClient.setClient(netClient());
   mqttClient.setServer(config.mqttServer, config.serverPort);
   mqttClient.setCallback(notifyAll);
 
@@ -662,7 +667,7 @@ void Observer::loop() {
     } else if (cable_ok && now - link_down_at >= OBSERVER_CABLE_LOSS_MS) {
       cable_ok = false;
       Serial.println("[INFO] ETH: cable unplugged, MQTT connection dropped");
-      if (isConnected()) ethClient.stop();
+      if (isConnected()) netClient().stop();
     }
   }
   if (!cable_ok) return;
@@ -704,7 +709,7 @@ void Observer::loop() {
     mqttClient.loop();
     if (millis() - loop_start - callback_ms >= MQTT_SOCKET_TIMEOUT_S * 1000UL && isConnected()) {
       Serial.println("[WARN] MQTT: a packet stopped arriving midway, reconnecting");
-      ethClient.stop();
+      netClient().stop();
     }
 
     // Drain at most ONE queued sample per pass. socketSend() can block for a
@@ -826,8 +831,17 @@ bool Observer::connectMQTT() {
     int state = mqttClient.state();
     if (state != last_logged_mqtt_state) {
       Serial.print("[ERR] MQTT: connection failed, state=");
+#if defined(OBSERVER_TLS) && OBSERVER_TLS
+      // Negative: TlsClient's own errors. Positive: picotls, a TLS alert sent by us
+      // (the alert number) or received from the broker (256 + the alert number).
+      if (config.useTLS) {
+        Serial.print(state);
+        Serial.print(" tls=");
+        state = tlsClient.lastError();
+      }
+#endif
       Serial.println(state);
-      last_logged_mqtt_state = state;
+      last_logged_mqtt_state = mqttClient.state();
     }
   }
 
@@ -942,6 +956,10 @@ void Observer::loadConfig() {
     file.read((char *)config.password, 64);
     file.read((char *)config.topic, 64);
 
+    // Absent from a file written before TLS existed: the default stays.
+    uint8_t tls;
+    if (file.read(&tls, 1) == 1) config.useTLS = tls != 0;
+
     file.close();
 
     // null-termination and restore defaults for empty fields.
@@ -989,6 +1007,9 @@ void Observer::savePrefs() {
 
   file.write((uint8_t *)config.topic, 64);
 
+  uint8_t tls = config.useTLS ? 1 : 0;
+  file.write(&tls, 1);
+
   file.close();
 }
 
@@ -1012,9 +1033,16 @@ void Observer::handleCommand(uint32_t sender_timestamp, char *command, char *rep
     // plus counters already takes ~98, so an unbounded host would push the tail
     // out and silently drop puberr/qdrop - the two fields worth reading. Better
     // to abbreviate the host than to lose the counters.
+#if defined(OBSERVER_TLS) && OBSERVER_TLS
+    const int host_max = 32;
+    const char *tls = config.useTLS ? " tls=on" : " tls=off";
+#else
+    const int host_max = 36;
+    const char *tls = "";
+#endif
     snprintf(reply, 160,
-             "mqtt host=%.36s:%u topic=%.24s auth=%s conn=%s state=%d q=%u/%u puberr=%lu qdrop=%lu",
-             config.mqttServer, config.serverPort, config.topic,
+             "mqtt host=%.*s:%u%s topic=%.24s auth=%s conn=%s state=%d q=%u/%u puberr=%lu qdrop=%lu", host_max,
+             config.mqttServer, config.serverPort, tls, config.topic,
              strlen(config.username) > 0 ? "yes" : "no",
              isConnected() ? "up" : (brokerRefusal() != NULL ? "refused" : "down"),
              mqttClient.state(), (unsigned)_q_count, (unsigned)OBSERVER_QUEUE_LEN,
@@ -1048,6 +1076,20 @@ void Observer::handleCommand(uint32_t sender_timestamp, char *command, char *rep
     reloadMQTT();
     return;
   }
+#if defined(OBSERVER_TLS) && OBSERVER_TLS
+  if ((arg = matchCmd(command, "mqttset tls")) != NULL) {
+    const bool on = strcmp(arg, "on") == 0;
+    if (!on && strcmp(arg, "off") != 0) {
+      snprintf(reply, 160, "ERR usage: mqttset tls on|off");
+      return;
+    }
+    config.useTLS = on;
+    snprintf(reply, 160, "OK tls=%s port=%u%s", arg, config.serverPort, on ? " (broker certificate not checked)" : "");
+    savePrefs();
+    reloadMQTT();
+    return;
+  }
+#endif
   if ((arg = matchCmd(command, "mqttset user")) != NULL) {
     copyArg(config.username, sizeof(config.username), arg); // empty = anonymous
     snprintf(reply, 160, "OK user=%s", config.username);
@@ -1163,8 +1205,9 @@ void Observer::handleCommand(uint32_t sender_timestamp, char *command, char *rep
 }
 
 void Observer::reloadMQTT() {
-  mqttClient.disconnect();
+  mqttClient.disconnect(); // on the previous client, plain or TLS
 
+  mqttClient.setClient(netClient());
   mqttClient.setServer(config.mqttServer, config.serverPort);
 
   // The operator just changed the config, so give it a clean slate: retry fast

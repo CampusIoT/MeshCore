@@ -1,0 +1,10 @@
+{
+  "name": "picotls",
+  "version": "0.0.0+e999a3d",
+  "description": "TLS 1.3 client core, vendored from https://github.com/h2o/picotls at e999a3d9980843905b6c3b0f519c8a59fa45efdb",
+  "license": "MIT",
+  "build": {
+    "flags": ["-I shim", "-D PTLS_HAVE_LOG=0", "-D PTLS_CLIENT_ONLY=1", "-D __thread="],
+    "srcFilter": ["+<picotls.c>", "+<stubs.c>"]
+  }
+}
