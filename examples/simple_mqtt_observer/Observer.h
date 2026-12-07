@@ -163,7 +163,7 @@ class Observer : public MyMesh {
   uint32_t n_queue_drops;
 
   // --- Deferred publish queue -------------------------------------------------
-  // logRxRaw(), logRxBadCrc() and logRxHeaderError() are called from Dispatcher::checkRecv(), logTx()
+  // logRxRaw(), logRxBadCrc(), logRxNoCrc() and logRxHeaderError() are called from Dispatcher::checkRecv(), logTx()
   // from Dispatcher::loop() when a send completes. Publishing from any is unsafe: EthernetClass::socketSend() spins with NO timeout, first waiting for
   // W5100S TX-buffer space and then for SEND_OK. A hung broker or a stalled TCP
   // connection therefore freezes the whole mesh node - no packet reception, no
@@ -176,6 +176,7 @@ class Observer : public MyMesh {
   enum SampleKind : uint8_t {
     SAMPLE_RX,     // received frame
     SAMPLE_BADRX,  // payload CRC failed: length and signal real, raw holds corrupt bytes
+    SAMPLE_NOCRC,  // header says no payload CRC: length and signal real, raw never checked
     SAMPLE_BADHDR, // header CRC failed: no length nor raw, rssi is the channel RSSI
     SAMPLE_TX,     // transmitted by this node: rssi and snr are meaningless
   };
@@ -215,6 +216,7 @@ public:
   void logRxRaw(float snr, float rssi, const uint8_t raw[], int len);
   // logRx can be used for MeshCore's packets with a valid header but by default, listens to any packet.
   void logRxBadCrc(float snr, float rssi, const uint8_t raw[], int len);
+  void logRxNoCrc(float snr, float rssi, const uint8_t raw[], int len);
   void logRxHeaderError(float channel_rssi);
   void logTx(mesh::Packet *pkt, int len);
 
@@ -290,7 +292,7 @@ private:
   /* Claim the ring slot for a new sample, dropping the oldest one when the ring is full. */
   Sample &pushSample();
 
-  /* Queue a received frame, good (SAMPLE_RX) or with a failed payload CRC (SAMPLE_BADRX). */
+  /* Queue a received frame: good (SAMPLE_RX), with a failed payload CRC (SAMPLE_BADRX) or with none (SAMPLE_NOCRC). */
   void queueRx(float snr, float rssi, const uint8_t raw[], int len, SampleKind kind);
 
   /* Serialise and publish at most one queued sample. Called from loop(), where blocking on the

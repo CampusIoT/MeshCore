@@ -398,6 +398,10 @@ void Observer::logRxBadCrc(float snr, float rssi, const uint8_t raw[], int len) 
   queueRx(snr, rssi, raw, len, SAMPLE_BADRX);
 }
 
+void Observer::logRxNoCrc(float snr, float rssi, const uint8_t raw[], int len) {
+  queueRx(snr, rssi, raw, len, SAMPLE_NOCRC);
+}
+
 void Observer::logRxHeaderError(float channel_rssi) {
   // Stamped when the failed header is detected, a few symbols into the frame,
   // not at its end like an RX sample. Nothing else to keep: no length, no bytes.
@@ -514,7 +518,10 @@ size_t Observer::formatSample(const Sample &s, char *out, size_t out_size) {
   // `direction` as other MeshCore observers publish it. An emission has no
   // RSSI or SNR, so a tx sample leaves both out rather than send zeros. A frame
   // whose payload CRC failed goes out as "direction":"badrx": its length and
-  // signal are real, at least one of its bytes is not. A failed header
+  // signal are real, at least one of its bytes is not. A frame whose header
+  // says it carries no payload CRC goes out as "nocrc": MeshCore always sends
+  // one, so the header itself is likely corrupt (or the frame is not
+  // MeshCore's), and its bytes were never checked. A failed header
   // ("badhdr") has no length nor bytes; its RSSI is the channel's, read while
   // the sender was still on air, a different quantity from a packet's RSSI and
   // so under its own key.
@@ -534,7 +541,7 @@ size_t Observer::formatSample(const Sample &s, char *out, size_t out_size) {
                  "{\"timestamp\":%s,\"gateway\":\"%s\",\"pub_key\":\"%s\","
                  "\"rssi\":%.1f,\"snr\":%.2f,\"length\":%u,\"data\":\"%s\",\"direction\":\"%s\"}",
                  ts, name_escaped, pub_key_string, (double)s.rssi, (double)s.snr, (unsigned)s.len, hexStr,
-                 s.kind == SAMPLE_BADRX ? "badrx" : "rx");
+                 s.kind == SAMPLE_BADRX ? "badrx" : s.kind == SAMPLE_NOCRC ? "nocrc" : "rx");
   }
 
   if (n < 0) return 0;
