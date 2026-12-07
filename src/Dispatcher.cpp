@@ -217,6 +217,8 @@ void Dispatcher::checkRecv() {
       float channel_rssi;
       if (bad_len > 0) {
         logRxBadCrc(_radio->getLastSNR(), _radio->getLastRSSI(), raw, bad_len);
+      } else if ((bad_len = _radio->getLastNoCrcLen()) > 0) {
+        logRxNoCrc(_radio->getLastSNR(), _radio->getLastRSSI(), raw, bad_len);
       } else if (_radio->getLastHeaderError(&channel_rssi)) {
         logRxHeaderError(channel_rssi);
       }

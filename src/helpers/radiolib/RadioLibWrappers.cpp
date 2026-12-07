@@ -145,6 +145,7 @@ bool RadioLibWrapper::checkHeaderError() {
 int RadioLibWrapper::recvRaw(uint8_t* bytes, int sz) {
   int len = 0;
   _bad_crc_len = 0;
+  _no_crc_len = 0;
   _header_error = false;
   if (state & STATE_INT_READY) {
     len = checkHeaderError() ? 0 : _radio->getPacketLength();
@@ -153,6 +154,7 @@ int RadioLibWrapper::recvRaw(uint8_t* bytes, int sz) {
       int err = _radio->readData(bytes, len);
       if (err == RADIOLIB_ERR_NONE && !lastRxHadCRC()) {
         err = RADIOLIB_ERR_LORA_HEADER_DAMAGED;  // header says no CRC, so the payload was never checked
+        _no_crc_len = len;  // read without error: its unchecked bytes are in `bytes`
       }
       if (err != RADIOLIB_ERR_NONE) {
         MESH_DEBUG_PRINTLN("RadioLibWrapper: error: readData(%d)", err);

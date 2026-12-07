@@ -17,6 +17,7 @@ protected:
   mesh::MainBoard* _board;
   uint32_t n_recv, n_sent, n_recv_errors;
   int _bad_crc_len;
+  int _no_crc_len;
   bool _header_error;
   float _header_error_rssi;
   int16_t _noise_floor, _threshold;
@@ -37,13 +38,14 @@ public:
   RadioLibWrapper(PhysicalLayer& radio, mesh::MainBoard& board)
     : _radio(&radio), _board(&board), _preamble_sf(0) {
     n_recv = n_sent = n_recv_errors = 0;
-    _bad_crc_len = 0; _header_error = false; _header_error_rssi = 0;
+    _bad_crc_len = 0; _no_crc_len = 0; _header_error = false; _header_error_rssi = 0;
   }
 
   void begin() override;
   virtual void powerOff() { _radio->sleep(); }
   int recvRaw(uint8_t* bytes, int sz) override;
   int getLastBadCrcLen() const override { return _bad_crc_len; }
+  int getLastNoCrcLen() const override { return _no_crc_len; }
   bool getLastHeaderError(float* channel_rssi) const override {
     if (_header_error && channel_rssi) *channel_rssi = _header_error_rssi;
     return _header_error;
